@@ -65,6 +65,11 @@ interface BraneContextValue {
   archiveDaemon: (id: string) => void;
   /** Unarchive a daemon and switch to it. */
   reconnectDaemon: (id: string) => void;
+  /** Stop connecting to the active daemon, without archiving it: this tab is
+   *  left on no daemon, the state the switcher picks one from. Only this tab:
+   *  the registry and the cross-tab default are untouched, so a reload tries
+   *  the default again. The × on the list's first-load spinner. */
+  leaveActiveDaemon: () => void;
   /** "Delete permanently": sign this device out of the daemon (its token is
    *  revoked there), then forget it. Rejects, forgetting nothing, when the
    *  daemon could not be told; `revoke: false` forgets it regardless. */
@@ -129,6 +134,7 @@ const BraneContext = createContext<BraneContextValue>({
   removeDaemon: () => {},
   archiveDaemon: () => {},
   reconnectDaemon: () => {},
+  leaveActiveDaemon: () => {},
   forgetDaemon: () => Promise.reject(new Error("no context")),
   rotateActiveToken: () => Promise.reject(new Error("no context")),
   subscribe: () => {},
@@ -572,6 +578,16 @@ export default function RootLayout() {
     [connectChannel],
   );
 
+  const handleLeaveActiveDaemon = useCallback(() => {
+    setActiveId(null);
+    setActiveDaemonId(null);
+    setActiveBraneId(null);
+    channelRef.current?.close();
+    channelRef.current = null;
+    channelParamsRef.current = null;
+    setConnected(false);
+  }, []);
+
   const handleForgetDaemon = useCallback(
     async (id: string, { revoke }: { revoke: boolean }) => {
       const daemon = loadDaemons().find((d) => d.id === id);
@@ -702,6 +718,7 @@ export default function RootLayout() {
     removeDaemon: handleRemoveDaemon,
     archiveDaemon: handleArchiveDaemon,
     reconnectDaemon: handleReconnectDaemon,
+    leaveActiveDaemon: handleLeaveActiveDaemon,
     forgetDaemon: handleForgetDaemon,
     rotateActiveToken: handleRotateToken,
     subscribe,
@@ -716,7 +733,7 @@ export default function RootLayout() {
     protocols: protocolView.commands,
     protocolLayers: protocolView.layers,
     narrativeIds,
-  }), [conn, connected, daemons, activeDaemon, activeBraneId, switchDaemon, switchBrane, handleAddDaemon, handleRemoveDaemon, handleArchiveDaemon, handleReconnectDaemon, handleForgetDaemon, handleRotateToken, subscribe, unsubscribe, subscribeActivity, unsubscribeActivity, onActivity, onHint, onStatus, onMeta, onToolUses, protocolView]);
+  }), [conn, connected, daemons, activeDaemon, activeBraneId, switchDaemon, switchBrane, handleAddDaemon, handleRemoveDaemon, handleArchiveDaemon, handleReconnectDaemon, handleLeaveActiveDaemon, handleForgetDaemon, handleRotateToken, subscribe, unsubscribe, subscribeActivity, unsubscribeActivity, onActivity, onHint, onStatus, onMeta, onToolUses, protocolView]);
 
   return (
     <BraneContext.Provider value={contextValue}>

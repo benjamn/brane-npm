@@ -1,13 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
 
 import { inspectCert, parseCertExpiry } from "../tls.js";
-import { CertManager } from "../daemon/cert-manager.js";
+import { CertManager, watchRetryDelay } from "../daemon/cert-manager.js";
 
 // We generate certs live (rather than checking in fixtures) so the tests
 // are time-machine-resistant: a cert valid for "60 days from now" is always
@@ -300,4 +300,169 @@ describe("CertManager.fs.watch hot reload", () => {
       assert.equal(reloadCount, 0);
       mgr.stop();
     });
+
+  // An 'error' event with no listener is thrown, so an unhandled watcher
+  // failure kills the daemon: on 2026-12-02 an in-place restart's successor
+  // died on `EMFILE: too many open files, watch` (libuv's word, on macOS, for
+  // an FSEvents stream it could not create). The watcher must absorb it.
+  it("survives a watcher 'error', re-attaches, and hot-reloads again",
+    { skip: !HAS_OPENSSL }, async () => {
+      const initial = generateSelfSignedCert({ host: "h.example.com", notAfterOffsetMs: 60 * 86_400_000 });
+      const { certPath, keyPath } = setupCertDir(initial);
+      const reloadedCerts: Buffer[] = [];
+      const warnings: string[] = [];
+      const mgr = new CertManager({
+        certPath, keyPath,
+        onReload: (cert) => { reloadedCerts.push(cert); },
+        resolveHost: () => "h.example.com",
+        log: (level, msg) => { if (level === "warn") warnings.push(msg); },
+        watchRetryMs: 30,
+      });
+      await mgr.ensureCert();
+      mgr.start();
+      await sleep(50);
+
+      const internals = mgr as unknown as { watcher: FSWatcher | null };
+      const first = internals.watcher;
+      assert.ok(first, "watcher should be attached after start()");
+
+      const err = Object.assign(new Error("EMFILE: too many open files, watch"), {
+        code: "EMFILE", errno: -24, syscall: "watch", filename: null,
+      });
+      assert.doesNotThrow(() => first.emit("error", err));
+      assert.equal(internals.watcher, null, "a failed watcher is detached");
+      assert.equal(warnings.length, 1, `expected one warning, got ${JSON.stringify(warnings)}`);
+      assert.match(warnings[0], /EMFILE/);
+
+      // Replace the cert while nothing is watching: the re-attach looks at
+      // the disk once, so this change is not lost.
+      const missed = generateSelfSignedCert({ host: "h.example.com", notAfterOffsetMs: 75 * 86_400_000 });
+      writeFileSync(certPath, missed.cert);
+      writeFileSync(keyPath, missed.key);
+
+      await sleep(150);
+      const second = internals.watcher;
+      assert.ok(second && second !== first, "a fresh watcher is attached after the retry delay");
+      assert.ok(
+        reloadedCerts.some((c) => c.equals(missed.cert)),
+        "the cert replaced during the gap is reloaded on re-attach",
+      );
+
+      // And the new watcher does its job.
+      const replacement = generateSelfSignedCert({ host: "h.example.com", notAfterOffsetMs: 90 * 86_400_000 });
+      writeFileSync(certPath, replacement.cert);
+      writeFileSync(keyPath, replacement.key);
+      await sleep(400);
+      assert.ok(reloadedCerts[reloadedCerts.length - 1].equals(replacement.cert));
+      mgr.stop();
+    });
+
+  it("cancels a pending watcher retry on stop()", { skip: !HAS_OPENSSL }, async () => {
+    const fixture = generateSelfSignedCert({ host: "h.example.com", notAfterOffsetMs: 60 * 86_400_000 });
+    const { certPath, keyPath } = setupCertDir(fixture);
+    const mgr = new CertManager({
+      certPath, keyPath,
+      onReload: () => {},
+      resolveHost: () => "h.example.com",
+      watchRetryMs: 30,
+    });
+    await mgr.ensureCert();
+    mgr.start();
+    await sleep(50);
+
+    const internals = mgr as unknown as { watcher: FSWatcher | null };
+    internals.watcher!.emit("error", new Error("boom"));
+    mgr.stop();
+    await sleep(100);
+    assert.equal(internals.watcher, null, "no watcher re-attaches after stop()");
+  });
+  it("retries a watch() that throws (certs directory gone), warning once, until the directory is back",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "brane-certmgr-"));
+      // Absent from the start here; in the daemon getCertsDir() creates it,
+      // so this stands in for a directory removed while the daemon runs.
+      const certsDir = join(dir, "certs");
+      const certPath = join(certsDir, "tls.crt");
+      const keyPath = join(certsDir, "tls.key");
+      const logs: Array<[string, string]> = [];
+      const mgr = new CertManager({
+        certPath, keyPath,
+        onReload: () => {},
+        resolveHost: () => undefined, // no Tailscale: the poll does nothing
+        log: (level, msg) => { logs.push([level, msg]); },
+        watchRetryMs: 10,
+        pollIntervalMs: 40,
+      });
+      await mgr.ensureCert();
+      mgr.start();
+      const internals = mgr as unknown as { watcher: FSWatcher | null; watchFailures: number };
+      assert.equal(internals.watcher, null);
+
+      // Several retries (10, 20, 40, 40, … ms) fail on the missing directory.
+      await sleep(200);
+      assert.ok(internals.watchFailures >= 4, `expected repeated retries, got ${internals.watchFailures}`);
+      const warnings = logs.filter(([level]) => level === "warn");
+      assert.equal(warnings.length, 1, `a persistent failure warns once, got ${JSON.stringify(warnings)}`);
+      assert.match(warnings[0][1], /ENOENT/);
+
+      // The directory comes back.
+      mkdirSync(certsDir);
+      await sleep(100);
+      assert.ok(internals.watcher, "the watcher attaches once the directory exists");
+      mgr.stop();
+    });
+
+  it("logs recovery once a re-attached watcher survives, and warns on the next failure",
+    { skip: !HAS_OPENSSL }, async () => {
+      const fixture = generateSelfSignedCert({ host: "h.example.com", notAfterOffsetMs: 60 * 86_400_000 });
+      const { certPath, keyPath } = setupCertDir(fixture);
+      const logs: Array<[string, string]> = [];
+      const mgr = new CertManager({
+        certPath, keyPath,
+        onReload: () => {},
+        resolveHost: () => "h.example.com",
+        log: (level, msg) => { logs.push([level, msg]); },
+        watchRetryMs: 150,
+      });
+      await mgr.ensureCert();
+      mgr.start();
+      await sleep(50);
+      const internals = mgr as unknown as { watcher: FSWatcher | null };
+      const recovered = () => logs.filter(([, m]) => m.includes("recovered")).length;
+      const warned = () => logs.filter(([level]) => level === "warn").length;
+
+      internals.watcher!.emit("error", new Error("first"));
+      assert.equal(warned(), 1);
+
+      // Re-attached at 150 ms, survival due at 300 ms: failing in between is
+      // a flap: no recovery, no second warning, and the backoff grows.
+      await sleep(210);
+      const flapping = internals.watcher;
+      assert.ok(flapping, "re-attached after the first retry delay");
+      flapping.emit("error", new Error("flap"));
+      assert.equal(recovered(), 0);
+      assert.equal(warned(), 1, "a failure within the same run stays quiet");
+
+      // Re-attached 300 ms after the flap, survival due 150 ms later, with
+      // no file event at all: that is recovery.
+      await sleep(600);
+      const survivor = internals.watcher;
+      assert.ok(survivor && survivor !== flapping);
+      assert.equal(recovered(), 1, `expected one recovery line, got ${JSON.stringify(logs)}`);
+
+      // A failure after recovery is a new run, and says so.
+      survivor.emit("error", new Error("second run"));
+      assert.equal(warned(), 2, `expected a second warning, got ${JSON.stringify(logs)}`);
+      assert.match(logs.filter(([level]) => level === "warn")[1][1], /second run/);
+      mgr.stop();
+    });
+
+  it("backs off from the base delay, doubling, up to the cap", () => {
+    const base = 60_000;
+    const cap = 60 * 60_000;
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 5, 6, 7].map((n) => watchRetryDelay(n, base, cap)),
+      [60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000, 3_600_000],
+    );
+  });
 });

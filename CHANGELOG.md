@@ -7,6 +7,21 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.19 - 2026-12-02
+
+A way out of a list that can't load, every awaiting session's color in
+the switcher, and a daemon that outlives its certificate watcher.
+
+- A × in the list's first-load spinner, or the switcher's **No daemon**
+  row, leaves the daemon for "No daemon selected", in that tab only
+  ([#698](https://github.com/benjamn/brane/pull/698)).
+- Several awaiting sessions glow as a pinwheel around the daemon row's
+  rim, an equal length each, so every color shows
+  ([#699](https://github.com/benjamn/brane/pull/699)).
+- A failed watch on the certificate directory no longer crashes the
+  daemon: it pauses hot reload and retries
+  ([#701](https://github.com/benjamn/brane/pull/701)).
+
 ## 0.3.18 - 2026-11-27
 
 Fixes to the daemon switcher's rows.

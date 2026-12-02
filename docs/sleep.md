@@ -31,7 +31,7 @@ can then be several times the size of one anyone would leave on.
 | Wake recipe | `wake` in `GET /api/status`, saved on the device's registry entry (`expo/lib/registry.ts`) at every good probe | How to wake this host; "none" is a recipe, with a reason |
 | Wake listener | `src/fly/wake-listener.ts`, started first by `docker-entrypoint.sh`; `[http_service]` in the `fly.toml` (/fly) | A second, public port answering `/wake` with which machine it is on (`{machine, region}`), so Fly Proxy has a service to start the machine for and the app can tell whose door answered |
 | Asleep state, Wake, Sleep | `src/shared/sleep.ts` (the rules), `expo/lib/reach.ts` (the store), the switcher in `expo/app/index.tsx` | Probe missed twice: *no answer*, for every kind of host, or *off the tailnet* when the tailnet says so. After a Wake the row follows the door's answer: *machine is up* once the right machine answered, *ewr answered* when a sibling did. Every row with a URL recipe has one Wake/Sleep slot in its ⋯ (`sleepWakeSlot`): Sleep while it answers, Wake while it doesn't, disabled while checking, waking or going to sleep |
-| The undead count | `AwaitingTracker.narratives()` → `awaiting` on `GET /api/status`; `multiAwaitingGlow` (`src/shared/narrative-status.ts`); `sleepLine`/`postureLine` (`src/shared/sleep.ts`); `noteAwaiting` (`expo/lib/reach.ts`) | A daemon's row glows with its awaiting narratives' hues |
+| The undead count | `AwaitingTracker.narratives()` → `awaiting` on `GET /api/status`; `multiAwaitingGlow`, `pinwheelGradient` (`src/shared/narrative-status.ts`), `expo/components/PinwheelGlow.tsx`; `sleepLine`/`postureLine` (`src/shared/sleep.ts`); `noteAwaiting` (`expo/lib/reach.ts`) | A daemon's row glows with its awaiting narratives' hues |
 
 The shared shapes (`WakeRecipe`, `SleepStatus`) have one definition,
 `src/shared/sleep.ts`, which the daemon imports, so the two sides cannot
@@ -393,15 +393,29 @@ The row shows it as the glow the narratives' own cards wear, and no
 longer in words: it once also said `3 sessions, 2 undead`, but each of
 the undead is already one of the sessions, so the line counted one agent
 twice and read as two kinds of thing. One
-awaiting narrative lights the daemon's row with its ring, in its hue;
-several split the rim by edge, top, bottom, left, right, one hue each
-(`multiAwaitingGlow`), until the edges run out at four. The hues come
-from the same per-device allocator as the cards' (`src/shared/glow-hues.ts`),
-so a remote daemon's waiting narrative previews the hue it will glow in
-once the operator switches there. Each edge is the ring's layers pushed
-to that side alone, the way the ring's one-sided top layer already is,
-pinned by `src/test/awaiting-glow.test.ts`. The geometry is reasoned,
-not yet eyeballed on a device; it is one table in that module to tune.
+awaiting narrative lights the daemon's row with its ring, in its hue
+(`multiAwaitingGlow`); several are a pinwheel of their hues centred on
+the row and seen only at its rim (`pinwheelGradient`, drawn by
+`expo/components/PinwheelGlow.tsx`), with no limit on how many. The hues
+come from the same per-device allocator as the cards'
+(`src/shared/glow-hues.ts`), so a remote daemon's waiting narrative
+previews the hue it will glow in once the operator switches there.
+
+The pinwheel's slices are equal lengths of rim, not equal angles. It
+replaced a split by edge (top, bottom, left, right, one hue each), which
+ran out at four, and on a wide, short row gave the top and bottom hues
+several times the light of the sides. Equal angles would have kept that
+unevenness: from the centre of a 300 × 56 row the short ends subtend 21°
+each. So the row is measured, its perimeter cut into equal arcs starting
+with the first hue centred on the top edge (two hues are still a top
+band and a bottom band), and each cut projected back to its angle. Each
+hue holds unmixed for half its slice and blends into its neighbours, in
+OKLab, across the rest. A `box-shadow` can't carry a gradient, so the
+pinwheel is a `conic-gradient` layer masked to the rim with four edge
+fades; the fades stop 22 px in, short of the middle, where the slices'
+spokes would otherwise cross the row's text. Pinned by
+`src/test/awaiting-glow.test.ts`; checked in Chromium against the old
+edges at 2, 3, 5 and 8 hues.
 
 ## Provisioning from a phone
 

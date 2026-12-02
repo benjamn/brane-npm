@@ -54,6 +54,7 @@ import NowPlayingDial from "@/components/NowPlayingDial";
 import type { JukeboxTrack } from "@shared/now-playing";
 import { fileHref } from "@/lib/routes";
 import DevicesLayer from "@/components/DevicesLayer";
+import PinwheelGlow from "@/components/PinwheelGlow";
 import { buildIsolateUrl, isIsolated, terminalOnlyHref } from "@shared/view-url";
 import { handOffNarrativeMenu } from "@shared/menu-handoff";
 import { useAppHost } from "@/lib/appHost";
@@ -709,6 +710,7 @@ function BraneSwitcher({
   connected,
   onSwitchBrane,
   onSwitchDaemon,
+  onLeaveDaemon,
   onAdd,
   onArchiveDaemon,
   onReconnectDaemon,
@@ -725,6 +727,8 @@ function BraneSwitcher({
   connected: boolean;
   onSwitchBrane: (braneId: string | null) => void;
   onSwitchDaemon: (id: string) => void;
+  /** Leave this tab on no daemon (the "No daemon" row). */
+  onLeaveDaemon: () => void;
   onAdd: (host: string, token: string) => Promise<void>;
   onArchiveDaemon: (id: string) => void;
   onReconnectDaemon: (id: string) => void;
@@ -793,12 +797,13 @@ function BraneSwitcher({
   // status, whenever the daemon is awake (not only while its socket is up).
   const activeSleep = activeDaemon && activeReach === "awake" ? parseSleepStatus(reach[activeDaemon.id]?.status?.sleep) : null;
   // The undead on each daemon that is up (expo/lib/reach.ts): the glow its
-  // row wears, in their own hues, and the count under its name
+  // row wears, in their own hues — one narrative's ring as a box-shadow,
+  // several as a PinwheelGlow layer — and the count under its name
   // (docs/sleep.md, "The undead count").
   const undeadOf = (id: string): string[] => reach[id]?.awaiting ?? [];
-  const glowOf = (nids: string[]) => multiAwaitingGlow(nids.map(glowHueFor));
   const activeUndead = activeDaemon && activeReach === "awake" ? undeadOf(activeDaemon.id) : [];
-  const activeGlow = glowOf(activeUndead);
+  const activeHues = activeUndead.map(glowHueFor);
+  const activeGlow = multiAwaitingGlow(activeHues);
   // The connected daemon's own view of the path to this device ("direct",
   // "relayed via nyc"): what a slow or stuck connection is usually about.
   const activePath = activeDaemon && activeReach === "awake" ? pathLabel(reach[activeDaemon.id]?.path) : null;
@@ -1052,6 +1057,7 @@ function BraneSwitcher({
                 activeGlow ? ({ boxShadow: activeGlow } as any) : null,
               ]}
             >
+            <PinwheelGlow hues={activeHues} radius={styles.daemonOption.borderRadius} />
             <Pressable
               style={styles.switcherRowMain}
               role="button"
@@ -1143,8 +1149,8 @@ function BraneSwitcher({
               const dReach = reachOf(d, reach[d.id]);
               const dWords = reachWords(dReach, d.wake, reach[d.id]?.wakeAnswer, tailnetWord(reach[d.id]));
               const dUp = !d.revoked && dReach === "awake";
-              const dUndead = dUp ? undeadOf(d.id) : [];
-              const dGlow = glowOf(dUndead);
+              const dHues = (dUp ? undeadOf(d.id) : []).map(glowHueFor);
+              const dGlow = multiAwaitingGlow(dHues);
               const dSleep = dUp ? parseSleepStatus(reach[d.id]?.status?.sleep) : null;
               return (
               <View
@@ -1157,6 +1163,7 @@ function BraneSwitcher({
                   dGlow ? ({ boxShadow: dGlow } as any) : null,
                 ]}
               >
+              <PinwheelGlow hues={dHues} radius={styles.daemonOption.borderRadius} />
               <Pressable
                 style={styles.switcherRowMain}
                 role="button"
@@ -1191,6 +1198,29 @@ function BraneSwitcher({
               </View>
               );
             })}
+
+            {/* No daemon: the state the spinner's × leaves this tab in, and
+                a choice here like any machine. Last of the rows, and the
+                current one while this tab is on none. */}
+            {daemons.length > 0 && (
+              <View style={[styles.daemonOption, styles.switcherRow, !activeDaemon && styles.daemonOptionActive]}>
+                <Pressable
+                  style={styles.switcherRowMain}
+                  role="button"
+                  onPress={() => {
+                    if (activeDaemon) onLeaveDaemon();
+                    setShowDropdown(false);
+                  }}
+                >
+                  <SwitcherRowText
+                    title="No daemon"
+                    dot="#666"
+                    word={activeDaemon ? "disconnect" : "not connected"}
+                    detail="this tab only · a reload reconnects"
+                  />
+                </Pressable>
+              </View>
+            )}
 
             {/* Archived: this daemon's hidden branes, then this device's
                 archived daemons. Kept, never shown unasked. */}
@@ -1683,6 +1713,7 @@ export default function NarrativeList() {
     addDaemon,
     archiveDaemon,
     reconnectDaemon,
+    leaveActiveDaemon,
     forgetDaemon,
     rotateActiveToken,
     onStatus,
@@ -1829,6 +1860,10 @@ export default function NarrativeList() {
 
   useEffect(() => {
     if (!conn) {
+      // Whatever load was in flight answers for a daemon this tab has left
+      // (the spinner's ×, or archiving the last one): drop it, so its list or
+      // its error a minute from now never lands on the empty state.
+      loadGenRef.current++;
       setNarratives([]);
       setFolds([]);
       setBranes([]);
@@ -2015,6 +2050,8 @@ export default function NarrativeList() {
   }, [onActivity, subscribeActivity, unsubscribeActivity]);
 
   const showEmptyNoDaemons = !conn && daemons.length === 0;
+  // Daemons, but this tab is on none: every one archived, or the spinner's ×.
+  const showEmptyNoneSelected = !conn && daemons.length > 0;
 
   // Brane filtering is server-side via fetchNarratives — narratives is
   // already scoped to the active brane (and includes archived in that case).
@@ -2216,6 +2253,7 @@ export default function NarrativeList() {
                   connected={connected}
                   onSwitchBrane={switchBrane}
                   onSwitchDaemon={switchDaemon}
+                  onLeaveDaemon={leaveActiveDaemon}
                   onAdd={handleAddDaemon}
                   onArchiveDaemon={archiveDaemon}
                   onReconnectDaemon={reconnectDaemon}
@@ -2272,8 +2310,29 @@ export default function NarrativeList() {
         </View>
       ) : loading ? (
         <View style={styles.center}>
-          <ActivityIndicator size="large" color="#5b9bd5" />
+          {/* The × stops waiting on a daemon that may never answer, leaving
+              this tab on none rather than making the operator pick another
+              one to get the spinner to go away. */}
+          <View style={styles.spinnerStop}>
+            <ActivityIndicator size="large" color="#5b9bd5" />
+            <Pressable
+              onPress={leaveActiveDaemon}
+              style={styles.spinnerStopButton}
+              role="button"
+              aria-label={activeDaemon ? `Stop connecting to ${activeDaemon.id}` : "Stop connecting"}
+            >
+              {/* Two bars, not a "×" glyph: a glyph sits where its font's
+                  metrics put it, a few px low; these are centered exactly. */}
+              <View style={[styles.spinnerStopBar, { transform: [{ rotate: "45deg" }] }]} />
+              <View style={[styles.spinnerStopBar, { transform: [{ rotate: "-45deg" }] }]} />
+            </Pressable>
+          </View>
         </View>
+      ) : showEmptyNoneSelected ? (
+        <MembraneEmpty
+          title="No daemon selected"
+          subtitle="Tap the daemon selector above to pick one"
+        />
       ) : error ? (
         <View style={styles.center}>
           <Text style={styles.errorText}>{error}</Text>
@@ -2449,6 +2508,27 @@ export default function NarrativeList() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+  },
+  spinnerStop: {
+    width: 56,
+    height: 56,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  spinnerStopButton: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 28,
+  },
+  // Placed by arithmetic on the 56 px box (the spinner's own centre), each
+  // rotated about its own centre.
+  spinnerStopBar: {
+    position: "absolute",
+    left: (56 - 16) / 2,
+    top: (56 - 3) / 2,
+    width: 16,
+    height: 3,
+    borderRadius: 1.5,
+    backgroundColor: "#5b9bd5",
   },
   center: {
     flex: 1,

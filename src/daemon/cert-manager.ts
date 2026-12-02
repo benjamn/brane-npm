@@ -47,6 +47,17 @@ const BACKOFF_SCHEDULE_MS = [
 /** fs.watch debounce: coalesce the multiple events a single rename emits. */
 const WATCH_DEBOUNCE_MS = 200;
 
+/** First re-attach delay after the watcher fails; doubles up to the poll interval. */
+const WATCH_RETRY_MS = 60 * 1000;
+
+/**
+ * The delay before the `failures`-th re-attach of a failed watcher (0 for
+ * the first): `base` doubling per failure, capped at `cap`.
+ */
+export function watchRetryDelay(failures: number, base: number, cap: number): number {
+  return Math.min(base * 2 ** failures, cap);
+}
+
 export type CertState =
   // No Tailscale on this host — we're not even trying. HTTP-only is fine.
   | "disabled"
@@ -89,6 +100,8 @@ export interface CertManagerOptions {
   resolveHost?: () => string | undefined;
   /** Override poll cadence (mostly for tests). */
   pollIntervalMs?: number;
+  /** First delay before re-attaching a failed fs.watch (mostly for tests). */
+  watchRetryMs?: number;
 }
 
 /**
@@ -119,6 +132,9 @@ export class CertManager {
   private pollTimer: NodeJS.Timeout | null = null;
   private watcher: FSWatcher | null = null;
   private watchDebounce: NodeJS.Timeout | null = null;
+  private watchRetryTimer: NodeJS.Timeout | null = null;
+  private watchFailures = 0;
+  private watchHealthyTimer: NodeJS.Timeout | null = null;
   private renewInflight: Promise<void> | null = null;
   private consecutiveFailures = 0;
   private stopped = false;
@@ -132,6 +148,7 @@ export class CertManager {
       log: opts.log ?? (() => {}),
       resolveHost: opts.resolveHost ?? getTailscaleHost,
       pollIntervalMs: opts.pollIntervalMs ?? POLL_INTERVAL_MS,
+      watchRetryMs: opts.watchRetryMs ?? WATCH_RETRY_MS,
     };
   }
 
@@ -219,6 +236,11 @@ export class CertManager {
       clearTimeout(this.watchDebounce);
       this.watchDebounce = null;
     }
+    if (this.watchRetryTimer) {
+      clearTimeout(this.watchRetryTimer);
+      this.watchRetryTimer = null;
+    }
+    this.clearWatchHealthyTimer();
     if (this.watcher) {
       try { this.watcher.close(); } catch {}
       this.watcher = null;
@@ -369,11 +391,13 @@ export class CertManager {
   }
 
   private attachWatcher(): void {
-    if (this.watcher) return;
+    if (this.watcher || this.stopped) return;
     // Watch the directory rather than the file — atomic rename removes the
     // original inode, which detaches a file-level watcher on most platforms.
     try {
-      this.watcher = watch(dirname(this.opts.certPath), (_event, filename) => {
+      const watcher = watch(dirname(this.opts.certPath), (_event, filename) => {
+        // An event is proof the watch works.
+        if (this.watchFailures > 0) this.watcherRecovered();
         if (filename !== "tls.crt" && filename !== "tls.key") return;
         if (this.watchDebounce) clearTimeout(this.watchDebounce);
         const t = setTimeout(() => {
@@ -388,13 +412,99 @@ export class CertManager {
         t.unref?.();
         this.watchDebounce = t;
       });
+      // An FSWatcher reports failures *after* it is attached as an 'error'
+      // event, and an 'error' event with no listener is thrown, which kills
+      // the daemon. On macOS libuv watches a directory through FSEvents and
+      // reports a failure to (re)create its stream as EMFILE, with
+      // filename null: that took the daemon down mid-restart on 2026-12-02.
+      // Hot reload is a convenience — the poll still renews — so losing the
+      // watcher costs a delay, never the process.
+      watcher.on("error", (err) => this.onWatcherError(watcher, err));
       // Same reason — the inotify handle on Linux keeps the event loop
       // alive even after we've called .close() (close drains async).
       // Unref so the test process can exit cleanly.
-      this.watcher.unref?.();
+      watcher.unref?.();
+      this.watcher = watcher;
+      // A re-attach after failures is proven by surviving: the certs
+      // directory sees an event about once in 60 days, too rarely to wait
+      // for. A watcher still alive after `watchRetryMs` counts as
+      // recovered; one that fails sooner keeps the run quiet and backing off.
+      if (this.watchFailures > 0) {
+        this.clearWatchHealthyTimer();
+        const t = setTimeout(() => {
+          this.watchHealthyTimer = null;
+          if (!this.stopped && this.watcher === watcher) this.watcherRecovered();
+        }, this.opts.watchRetryMs);
+        t.unref?.();
+        this.watchHealthyTimer = t;
+      }
     } catch (err) {
-      this.opts.log("warn", `Failed to attach cert watcher: ${(err as Error).message}`);
+      // Synchronous: the certs directory was removed while the daemon ran
+      // (getCertsDir() creates it at startup), or the platform refused
+      // outright (Linux's inotify watch limit).
+      this.watcherFailed(`Failed to attach cert watcher: ${(err as Error).message}`);
     }
+  }
+
+  private onWatcherError(watcher: FSWatcher, err: Error): void {
+    if (this.watcher === watcher) {
+      this.watcher = null;
+      this.clearWatchHealthyTimer();
+    }
+    try { watcher.close(); } catch {}
+    if (this.stopped) return;
+    this.watcherFailed(`Cert watcher failed: ${err.message}`);
+  }
+
+  /**
+   * Warn on the first failure of a run, then retry quietly: a failure that
+   * persists (a removed certs directory, an exhausted inotify limit) would
+   * otherwise put the same line in the log every hour, forever. The run
+   * ends, with one line saying so, when a re-attached watcher survives or
+   * delivers an event; the next failure warns again.
+   */
+  private watcherFailed(message: string): void {
+    if (this.watchFailures === 0) {
+      this.opts.log("warn", `${message} — hot reload paused, retrying quietly`);
+    }
+    this.scheduleWatcherRetry();
+  }
+
+  private watcherRecovered(): void {
+    this.clearWatchHealthyTimer();
+    this.watchFailures = 0;
+    this.opts.log("info", "Cert watcher recovered — hot reload resumed");
+  }
+
+  private clearWatchHealthyTimer(): void {
+    if (this.watchHealthyTimer) {
+      clearTimeout(this.watchHealthyTimer);
+      this.watchHealthyTimer = null;
+    }
+  }
+
+  /**
+   * Re-attach the watcher after a failure, backing off from
+   * `watchRetryMs` to the poll interval. On re-attach, look at the disk
+   * once: a cert replaced while nothing watched is picked up now rather
+   * than at the next renewal.
+   */
+  private scheduleWatcherRetry(): void {
+    if (this.stopped || this.watchRetryTimer) return;
+    const delay = watchRetryDelay(
+      this.watchFailures,
+      this.opts.watchRetryMs,
+      this.opts.pollIntervalMs,
+    );
+    this.watchFailures++;
+    const t = setTimeout(() => {
+      this.watchRetryTimer = null;
+      if (this.stopped) return;
+      this.attachWatcher();
+      if (this.watcher) this.handleExternalChange();
+    }, delay);
+    t.unref?.();
+    this.watchRetryTimer = t;
   }
 
   private handleExternalChange(): void {

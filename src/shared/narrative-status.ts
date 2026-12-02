@@ -13,8 +13,9 @@
  * to a random hue still clear of the others.
  *
  * A daemon's row in the brane switcher wears the glows of the narratives
- * awaiting on it (`multiAwaitingGlow`): one narrative, its ring, in its own
- * hue; several, the rim split by edge, one hue each. `GET /api/status` lists
+ * awaiting on it: one narrative, its ring, in its own hue (`multiAwaitingGlow`);
+ * several, a pinwheel of their hues round the rim (`pinwheelGradient`), each
+ * an equal length of it. `GET /api/status` lists
  * them as `awaiting`, and the row counts them as the undead (docs/sleep.md).
  *
  * The fact comes from the daemon's `awaiting` bit (src/daemon/awaiting.ts).
@@ -58,40 +59,99 @@ export function awaitingGlow(h: number): string {
 export const AWAITING_STATUS = "awaiting";
 export const NOT_AWAITING_STATUS = "not_awaiting";
 
-/** The ring's three centred layers as (offset, blur) pairs for one edge:
- *  offset o, blur b and spread -b put the hole's near edge o - b inside the
- *  box, the ring's spread (1, 2, 4), and the other three sides -b past the
- *  box, out of the blur's reach, exactly as the ring's one-sided top layer
- *  does. Lightness, chroma and alpha are the ring's. */
-const EDGE_LAYERS: Array<[offset: number, blur: number, l: number, c: number, a: number]> = [
-  [4, 3, 0.78, 0.16, 0.95],
-  [20, 18, 0.74, 0.15, 0.55],
-  [44, 40, 0.7, 0.14, 0.28],
-];
-
-/** Top, bottom, left, right: the order edges take hues. A switcher row is
- *  wide and short, so the long edges go first and two hues read as two bands. */
-const EDGES: Array<[dx: number, dy: number]> = [[0, 1], [0, -1], [1, 0], [-1, 0]];
-
-/** How many hues one row can wear at once before the edges run out. */
-export const GLOW_EDGES = EDGES.length;
-
 /** The glow of several awaiting narratives on one row — a daemon's in the
  *  brane switcher. One hue is {@link awaitingGlow}, the same ring the
- *  narrative's own card wears. Two or more split the rim by edge, each edge
- *  in one narrative's hue, so the colors and the count read together; past
- *  {@link GLOW_EDGES} the edges run out, and the row's text carries the
- *  count. Undefined for no hues, so the style can be spread in. */
+ *  narrative's own card wears, as an inset `box-shadow`. Two or more are a
+ *  pinwheel ({@link pinwheelGradient}), which a shadow cannot draw: the
+ *  row renders it as a layer of its own, and this returns undefined for
+ *  them, as for no hues, so the style can be spread in either way. */
 export function multiAwaitingGlow(hues: number[]): string | undefined {
-  if (hues.length === 0) return undefined;
-  if (hues.length === 1) return awaitingGlow(hues[0]);
-  const px = (n: number) => (n === 0 ? "0" : `${n}px`);
-  const layers: string[] = [];
-  hues.slice(0, EDGES.length).forEach((h, i) => {
-    const [dx, dy] = EDGES[i];
-    for (const [o, b, l, c, a] of EDGE_LAYERS) {
-      layers.push(`inset ${px(dx * o)} ${px(dy * o)} ${b}px -${b}px oklch(${l} ${c} ${h} / ${a})`);
-    }
-  });
-  return layers.join(", ");
+  return hues.length === 1 ? awaitingGlow(hues[0]) : undefined;
 }
+
+/** How much of each pinwheel slice holds its hue unmixed. The rest, split
+ *  across the slice's two boundaries, blends into the neighbours: enough
+ *  that the rim reads as one turning wheel, little enough that every hue
+ *  still shows pure somewhere, however many there are. */
+export const PINWHEEL_PLATEAU = 0.5;
+
+/** The pinwheel's colors: the ring's brightest layer, rim-strength. The
+ *  falloff inward is the mask's ({@link PINWHEEL_MASK}), not the color's. */
+export const pinwheelColor = (h: number) => `oklch(0.78 0.16 ${h})`;
+
+/**
+ * The angle, clockwise from straight up as `conic-gradient` measures it, at
+ * which a ray from the centre of a `width` × `height` box meets its rim `s`
+ * along the perimeter, walking clockwise from the top edge's midpoint.
+ * Unwrapped: `s` past the perimeter gives angles past 360, negative `s`
+ * negative angles.
+ */
+export function perimeterAngle(s: number, width: number, height: number): number {
+  const a = width / 2;
+  const b = height / 2;
+  const p = 4 * (a + b);
+  const turns = Math.floor(s / p);
+  let t = s - turns * p;
+  let x: number;
+  let y: number; // y grows downward, as on screen
+  if (t < a) [x, y] = [t, -b];
+  else if ((t -= a) < 2 * b) [x, y] = [a, t - b];
+  else if ((t -= 2 * b) < 2 * a) [x, y] = [a - t, b];
+  else if ((t -= 2 * a) < 2 * b) [x, y] = [-a, b - t];
+  else [x, y] = [(t -= 2 * b) - a, -b];
+  const deg = (Math.atan2(x, -y) * 180) / Math.PI;
+  return (deg < 0 ? deg + 360 : deg) + turns * 360;
+}
+
+/**
+ * Several hues as a pinwheel centred on a `width` × `height` row, for a
+ * layer masked to the rim ({@link PINWHEEL_MASK}).
+ *
+ * The slices are equal lengths of *rim*, not equal angles. The earlier
+ * version gave each hue an edge, so it ran out at four, and on a wide,
+ * short row the top and bottom hues outweighed the sides several times
+ * over. Equal angles would only move that problem: from the centre of a
+ * 300 × 56 row the short ends subtend 21° each, and a degree near a long
+ * edge's middle covers a thirtieth of the rim a degree near its corner
+ * does. So the perimeter is cut into equal arcs, starting with the first
+ * hue centred on the top edge, and each cut is projected back to the
+ * angle it sits at. Two hues are then a top band and a bottom band, as
+ * before; more share the rim evenly, with no limit.
+ *
+ * Interpolation is left to the default, which for `oklch` stops is OKLab:
+ * a straight line between neighbours, never a detour round the hue wheel
+ * through a third session's color.
+ */
+export function pinwheelGradient(hues: number[], width: number, height: number): string | undefined {
+  if (hues.length === 0 || !(width > 0) || !(height > 0)) return undefined;
+  const p = 2 * (width + height);
+  const slice = p / hues.length;
+  const half = (slice * PINWHEEL_PLATEAU) / 2;
+  const from = perimeterAngle(-half, width, height);
+  const deg = (s: number) => `${+(perimeterAngle(s, width, height) - from).toFixed(2)}deg`;
+  const stops: string[] = [];
+  hues.forEach((h, i) => {
+    const c = pinwheelColor(h);
+    stops.push(`${c} ${deg(i * slice - half)}`, `${c} ${deg(i * slice + half)}`);
+  });
+  // Back round to the first hue, so the last slice blends into it too.
+  stops.push(`${pinwheelColor(hues[0])} ${deg(p - half)}`);
+  return `conic-gradient(from ${+from.toFixed(2)}deg, ${stops.join(", ")})`;
+}
+
+/** One edge's fade for the pinwheel's mask: near-opaque at the rim, gone
+ *  {@link PINWHEEL_REACH}px in. The stops follow the ring's layers — a bright
+ *  line, a glow, a faint tail — so the pinwheel and a single narrative's
+ *  ring read as the same light. It stops short of the ring's 40px tail: a
+ *  switcher row is under 60px tall, and a tail that long from top and
+ *  bottom meets in the middle, where the slices converge on the centre and
+ *  their spokes would show as an X across the row's text. */
+const fade = (side: string) =>
+  `linear-gradient(to ${side}, rgba(0,0,0,0.95) 0, rgba(0,0,0,0.6) 2px, rgba(0,0,0,0.28) 7px, rgba(0,0,0,0.1) 14px, transparent ${PINWHEEL_REACH}px)`;
+
+/** How far in from each edge the pinwheel shows. */
+export const PINWHEEL_REACH = 22;
+
+/** The pinwheel's mask: the four edges' fades, added, so only the rim shows
+ *  and the middle of the row stays the row's own. */
+export const PINWHEEL_MASK = ["bottom", "top", "right", "left"].map(fade).join(", ");

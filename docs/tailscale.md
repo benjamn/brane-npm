@@ -83,7 +83,7 @@ HTTPS up:
 
 - **Startup:** ensure a valid cert exists at the canonical path, provisioning one if it is missing or expired.
 - **Renewal:** check hourly; renew when fewer than 30 days remain on the 90-day issuance. A failed renewal backs off 1 h, 2 h, 4 h, 8 h, 24 h and stays there; the old cert keeps serving until it actually expires.
-- **Hot reload:** `fs.watch` on the cert file, debounced 200 ms (a rename emits several events), and every bound HTTPS server gets `setSecureContext`. No restart, whether the manager renewed or the operator ran `brane certify`.
+- **Hot reload:** `fs.watch` on the cert's directory (a rename replaces the file's inode, which would detach a watch on the file), debounced 200 ms (a rename emits several events), and every bound HTTPS server gets `setSecureContext`. No restart, whether the manager renewed or the operator ran `brane certify`. A watcher that fails is closed and re-attached, after 1 min doubling to 1 h, with a warning on the first failure of a run and one line when a re-attached watcher has survived 1 min (or delivered an event), after which the next failure warns again; on re-attach the cert is read once, so a replacement made in the gap still lands. The watcher's `'error'` listener is load-bearing: without one, Node throws the event, and on 2026-12-02 an `EMFILE` from FSEvents (libuv's code for an `FSEventStreamStart` that failed) killed a daemon mid-restart.
 - **State:** `disabled` (no Tailscale: HTTP only, and that is fine), `valid`, `renewing`, `failed`, with expiry, next attempt and last error. Surfaced on `GET /api/status`, pushed to the app, printed by `brane daemon status`.
 
 The cert is valid for the MagicDNS name and nothing else, which is why
