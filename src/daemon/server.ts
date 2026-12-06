@@ -74,6 +74,7 @@ import { archiveRefusal } from "./archive-gate.js";
 import { DbTokenStore, bootstrapTokens, legacyTokenWarning, parseTokenHashes, liveAgentTokenId, mintAgentToken, recordLauncher, settleAgentLaunch, verifyAgentToken } from "../db/tokens.js";
 import { closeSocketsOf, forgetSelfRoute, listTokensRoute, socketOwners, retireTokens } from "./token-routes.js";
 import { getConfig, resolveAppHost } from "../commands/config.js";
+import { parsePublicUrl, relyingPartyFor } from "../public-url.js";
 import { doSpawn, buildGooseExtensionArg, reestablishMcpConfigArgs, braneTmuxEnv, ensureHookConfig, resolveAgentCommand, LIVE_LOOP_PROMPT, codexReviveArgs, codexSupportsNoDaemon, kickoffPrompt } from "../commands/spawn.js";
 import { ensureSessionAffinityConfig } from "../session-affinity.js";
 import { revivedContent, restartedContent } from "../shared/narrative-format.js";
@@ -758,6 +759,12 @@ function parseBody(req: IncomingMessage): Promise<string> {
  *  operator's shell has always had, and confine everyone else to `$HOME`;
  *  see `src/folds.ts`. */
 export function isLoopbackRequest(req: IncomingMessage): boolean {
+  // Forwarded means remote. A proxy in front of the daemon (`tailscale
+  // serve` for an account Tailscale won't certify; src/public-url.ts)
+  // connects from 127.0.0.1 on behalf of a device anywhere on the tailnet,
+  // and says so in these headers, which serve always sets and overwrites.
+  // A local process that sends one only gives up standing it had.
+  if (req.headers["x-forwarded-for"] !== undefined || req.headers["forwarded"] !== undefined) return false;
   // `daemon.sock` has no remote address; reaching it at all means this
   // machine, and this Unix account (src/daemon/local-socket.ts).
   if (isUnixConnection(req.socket)) return true;
@@ -1276,10 +1283,11 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     // The hostname the served certificate names: what the browser sees, so
     // what the RP ID must be. Read from the cert itself rather than from
     // Tailscale, which may be blind at this moment while the cert is fine.
+    // Behind a proxy that terminates TLS, the browser is instead at the URL
+    // the operator configured (`relyingPartyFor`, src/public-url.ts).
     const host = currentTlsOpts ? certificateHost(currentTlsOpts.cert) : null;
-    if (!tls || !host) return null;
-    const origin = actualPort === 443 ? `https://${host}` : `https://${host}:${actualPort}`;
-    return { rpId: host, origin, origins: [origin] };
+    const cert = tls && host ? { host, port: actualPort } : null;
+    return relyingPartyFor(parsePublicUrl(getConfig("public_url", db)), cert);
   };
   const ceremonies = new Ceremonies({
     credentials: credentialStore,

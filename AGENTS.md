@@ -308,7 +308,9 @@ change one of those, read its doc first.
   `src/commands/meld.ts`): what listens and what the kernel refuses, the
   re-probe policy, certificate provisioning, renewal and hot reload, the
   HTTP fallback, why meld never advertises a LAN address, running
-  Tailscale beside WARP and in containers.
+  Tailscale beside WARP and in containers, and a daemon behind `tailscale
+  serve` (`public_url`, `src/public-url.ts`; a forwarded request is never
+  loopback).
 - [Session Affinity](docs/session-affinity.md) (`src/session-affinity.ts`):
   the `X-Session-Affinity` header for claude sessions on Fireworks.
 - [Doctor](docs/doctor.md) (`src/commands/doctor.ts`, `src/test/`): `brane

@@ -24,7 +24,8 @@ path is the whole defense.
 | Re-probing | `src/daemon/tailscale-rebind.ts` | keeps asking while blind, binds addresses as they appear |
 | Certificates | `src/tls.ts`, `src/daemon/cert-manager.ts` | `tailscale cert` on first start, renewal, hot reload |
 | HTTP fallback | `startServer` | plain HTTP on a second stable port, private addresses only |
-| Meld's host | `buildMeldUrl`, `src/commands/meld.ts` | the tailnet name, else loopback; a LAN IP only by explicit `--host` |
+| Meld's host | `buildMeldUrl`, `src/commands/meld.ts` | `public_url` if set, else the tailnet name, else loopback; a LAN IP only by explicit `--host` |
+| Behind a proxy | `src/public-url.ts`, `isLoopbackRequest` | `public_url` for a daemon Tailscale won't certify; a forwarded request is never loopback |
 
 ## Detection never throws
 
@@ -96,7 +97,90 @@ available but could not be used for the host chosen.
 been one shell command and no code (claude-c11142c9:6). The daemon
 terminates TLS itself so it owns the cert lifecycle, reports its state,
 and behaves identically whether or not `serve` is running on the
-machine (claude-c11142c9:7, :9, :10).
+machine (claude-c11142c9:7, :9, :10). The one exception is a daemon that
+cannot get a cert at all; see the next section.
+
+## Behind a proxy: macOS accounts outside `admin`
+
+Since Tailscale 1.106.3 the macOS Standalone app gives the CLI's LocalAPI
+token only to the `admin` group: `/Library/Tailscale/sameuserproof-<port>`
+is `0640 root:admin` (tailscale/tailscale#22894, not in the release notes).
+A standard account keeps the tunnel, but every CLI command, `status` and
+`cert` included, is refused with "the Tailscale CLI is only available to
+users in the "admin" group" (claude-h58gbf68:17, :20). Its daemon sees no
+Tailscale, so it listens on loopback only and has no certificate.
+
+That loopback-only daemon is exactly what `tailscale serve` wants in front
+of it. Tailscale holds the cert and key, terminates TLS, and forwards to
+`127.0.0.1`, so the key never leaves Tailscale and each account keeps its
+own separate daemon. Sharing one admin-provisioned key with the other
+accounts was built and rejected (claude-h58gbf68:56; the branch
+`tailscale-nonadmin-macos` keeps it). So was detecting serve automatically,
+as more machinery than two lines of setup (claude-h58gbf68:82, :83). Per
+account, with P that account's daemon port (`brane daemon status`; it is
+stable, and a daemon whose port is taken at start fails rather than move):
+
+```sh
+# an admin, once (Tailscale keeps it across reboots):
+tailscale serve --bg --https=P http://127.0.0.1:P
+# that account:
+brane config public_url https://<this machine's MagicDNS name>:P
+brane daemon restart
+```
+
+A standard account given sudo for it could run the serve line itself,
+since root can read the token (reasoned, not yet tried from a standard
+account). The sudoers rule must name the exact command line, port
+included, never `tailscale serve *`: serve can also publish files and
+directories with the extension's privileges, so a blanket rule could
+expose anything the extension can read (claude-h58gbf68:96). Name the
+`/usr/local/bin/tailscale` wrapper, not the app binary it runs: that binary
+picks CLI or GUI from its environment, and with an empty one it tries to
+start the GUI (claude-sr86fxzm:15, claude-h58gbf68:98).
+
+`public_url` (`src/public-url.ts`) is where devices reach the daemon:
+`brane meld` writes it into the link, and passkey ceremonies take their
+relying party from it (`relyingParty` in `server.ts`), since a daemon
+without a cert has no other name to offer. It must be an `https://` origin
+with a domain name (passkeys cannot bind to an IP) and no path or
+credentials. A daemon that also has its own cert for the same host accepts
+passkeys at both origins (`relyingPartyFor`). Because it decides where a meld sends a fresh
+device token, `brane config` refuses it in an agent's session, as `brane
+meld --remote` refuses there. Changing its host strands passkeys enrolled
+for the old one, as renaming the machine would.
+
+A daemon behind serve must not have a certificate of its own. With one it
+speaks only HTTPS, on loopback too, so serve's `http://127.0.0.1:P` target
+gets nothing it can read and answers every request with 502, which the
+browser reports as a missing `Access-Control-Allow-Origin` (claude-h58gbf68:113,
+:114). A standard account has one if it ran `tailscale cert` before 1.106.3,
+and cannot renew it. Move it aside (`mv ~/.brane/certs
+~/.brane/certs.pre-tailscale-1.106`) and restart; `brane config public_url`
+warns when the daemon still has one (`ownCertWarning`).
+
+**Forwarded means remote.** Behind serve every device on the tailnet
+connects from `127.0.0.1`, and the daemon trusts loopback callers further
+than others: agent tokens work only from this machine, and fold
+registration and absorb are confined to `$HOME` for everyone else. So
+`isLoopbackRequest` treats any request carrying `X-Forwarded-For` or
+`Forwarded` as remote, ahead of every other check. Serve sets
+`X-Forwarded-For` on every request and WebSocket upgrade and overwrites one
+a client sends (measured, claude-h58gbf68:74), and a local process that
+adds the header only gives up standing it had. This holds whether or not
+`public_url` is set, for any proxy put in front of a daemon.
+
+What this setup does not cover:
+
+- **A stopped daemon's port.** While the account's daemon is down, another
+  local account could listen on `127.0.0.1:P` and receive, through serve and
+  behind a valid cert, the token a device sends. Admin accounts' daemons
+  are not exposed this way (a squatter there has no key). Accepted for now
+  (claude-h58gbf68:86); the fix is the app checking the daemon's identity
+  before it sends a token. `unix:` serve targets would avoid the port, but
+  the Standalone extension answers 502 for them.
+- **What the daemon knows about Tailscale.** `brane doctor` still says
+  Tailscale is not detected, and `GET /api/tailnet` has no peers, because
+  both read the CLI. Neither stops the setup above from working.
 
 ## The HTTP fallback
 
@@ -168,3 +252,4 @@ all: no tailnet, no route.
 | `src/test/cert-manager.test.ts` | the renewal window, the backoff, and the hot reload on a replaced file |
 | `src/test/meld.test.ts` | the host preference, the `useTls` gate, `--local` and `--app` |
 | `src/test/remote-meld.test.ts` | the loopback-fallback "wait" on a remote machine with no tailnet name |
+| `src/test/public-url.test.ts` | `public_url` validation and its refusal in an agent's session, the passkey relying party it implies, meld advertising it, and forwarded requests (plain, `Forwarded`, WebSocket upgrade, the daemon's socket) never counting as loopback |

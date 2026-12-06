@@ -7,6 +7,27 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.20 - 2026-12-06
+
+A daemon can sit behind `tailscale serve`, for macOS accounts that
+Tailscale no longer gives a certificate.
+
+- Since Tailscale 1.106.3, a macOS account outside `admin` can't run the
+  `tailscale` CLI, so its daemon gets no certificate and is reachable
+  from that Mac only. An admin can put `tailscale serve --bg --https=P
+  http://127.0.0.1:P` in front of it, and `brane config public_url
+  https://<name>:P` tells brane where it answers: `brane meld` links
+  there, and passkeys use that host. Setup is in `docs/tailscale.md`,
+  "Behind a proxy" ([#703](https://github.com/benjamn/brane/pull/703)).
+- A request that a proxy forwarded (one carrying `X-Forwarded-For` or
+  `Forwarded`) no longer counts as coming from this machine, so a device
+  reaching the daemon through serve gets a device's standing, not the
+  local shell's. Put serve only in front of this version or later
+  ([#703](https://github.com/benjamn/brane/pull/703)).
+- `brane config public_url` warns when the daemon still has a
+  certificate of its own, which makes serve answer every request
+  with 502 ([#704](https://github.com/benjamn/brane/pull/704)).
+
 ## 0.3.19 - 2026-12-02
 
 A way out of a list that can't load, every awaiting session's color in

@@ -4,6 +4,7 @@ import qrcode from "qrcode-terminal";
 import type Database from "better-sqlite3";
 import { getDaemonAddress, openDatabase } from "../db/schema.js";
 import { getTailscaleHost } from "../tailscale.js";
+import { parsePublicUrl } from "../public-url.js";
 import { connectionFragment } from "../shared/view-url.js";
 import { CONFIG_DEFAULTS, getConfig, resolveAppHost } from "./config.js";
 import { cleanAppHost } from "../shared/app-origin.js";
@@ -87,6 +88,28 @@ export function buildMeldUrl(opts: MeldUrlOptions): MeldUrlResult {
   const { db, daemon } = opts;
   const { port, token } = daemon;
 
+  let path = opts.path ?? "/";
+  if (!path.startsWith("/")) path = "/" + path;
+
+  // Where the shared app lives is config, never a literal: a fork sets its
+  // own default (CONFIG_DEFAULTS), an operator sets `app_domain`, and a
+  // one-off `--app` wins over both. The daemon trusts none of them — the
+  // token is the credential — so this only decides which copy of the app
+  // the phone loads.
+  const appHost = resolveAppHost(opts.app ?? getConfig("app_domain", db));
+
+  // A proxy that terminates TLS in front of the daemon (`tailscale serve`
+  // for an account Tailscale won't certify): the operator said where it
+  // answers, and that is where devices go, unless this meld names a host or
+  // asked for a local link (src/public-url.ts). Decided before asking
+  // Tailscale, whose CLI such an account is refused.
+  const publicUrl = !opts.host && opts.local !== true ? parsePublicUrl(getConfig("public_url", db)) : null;
+  if (publicUrl) {
+    const served = { daemonHost: publicUrl.hostPort, scheme: "https" as const, useLocal: false };
+    const url = meldLink({ ...served, appHost }, token, path);
+    return { url, ...served, appHost, isLoopbackFallback: false, tlsDegraded: false };
+  }
+
   const tailscaleHost =
     "tailscaleHost" in opts ? opts.tailscaleHost : getTailscaleHost();
   const host = opts.host ?? tailscaleHost ?? "127.0.0.1";
@@ -116,16 +139,6 @@ export function buildMeldUrl(opts: MeldUrlOptions): MeldUrlResult {
   // so we're silently emitting plain HTTP instead of the expected HTTPS.
   const tlsDegraded =
     !!tailscaleHost && host === tailscaleHost && !tls && opts.local !== true;
-
-  let path = opts.path ?? "/";
-  if (!path.startsWith("/")) path = "/" + path;
-
-  // Where the shared app lives is config, never a literal: a fork sets its
-  // own default (CONFIG_DEFAULTS), an operator sets `app_domain`, and a
-  // one-off `--app` wins over both. The daemon trusts none of them — the
-  // token is the credential — so this only decides which copy of the app
-  // the phone loads.
-  const appHost = resolveAppHost(opts.app ?? getConfig("app_domain", db));
 
   const url = meldLink({ daemonHost, scheme, useLocal, appHost }, token, path);
   return { url, daemonHost, scheme, useLocal, appHost, isLoopbackFallback, tlsDegraded };

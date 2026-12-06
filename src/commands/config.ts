@@ -5,6 +5,7 @@ import { cleanAppHost } from "../shared/app-origin.js";
 import { configValueRefusal } from "../daemon/verification-gate.js";
 import { DbCredentialStore } from "../db/credentials.js";
 import { orphanedCredentials, recordedRpId } from "../daemon/verification-rename.js";
+import { ownCertWarning, publicUrlRefusal } from "../public-url.js";
 
 // Well-known config keys and their defaults
 export const CONFIG_DEFAULTS: Record<string, string> = {
@@ -34,10 +35,17 @@ export function resolveAppHost(value: string | null | undefined): string {
   return cleanAppHost(value ?? "") || cleanAppHost(CONFIG_DEFAULTS.app_domain);
 }
 
-/** Why `brane config <key> <value>` is refused, or null. Only the
- *  `verification*` keys are validated: a wrong value there would lock every
- *  device out or loosen the gate. */
-export function configSetRefusal(key: string, value: string, db?: Database.Database): string | null {
+/** Why `brane config <key> <value>` is refused, or null. The
+ *  `verification*` keys are validated, since a wrong value there would lock
+ *  every device out or loosen the gate, and `public_url`, which decides
+ *  where meld sends a device's token (src/public-url.ts). */
+export function configSetRefusal(
+  key: string,
+  value: string,
+  db?: Database.Database,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (key === "public_url") return publicUrlRefusal(value, env);
   if (!key.startsWith("verification")) return null;
   if (!db) return configValueRefusal(key, value, { credentials: 0 });
   // Only a credential enrolled for the host the daemon serves can verify
@@ -192,6 +200,14 @@ export const configCommand = defineCommand({
         value,
       );
       console.log(`${key}=${value}`);
+      if (key === "public_url") {
+        // meld reads it now; the daemon records the passkey host it implies
+        // at start (src/daemon/verification-rename.ts).
+        console.log("Run `brane daemon restart` so the daemon records the new host for passkeys.");
+        const tls = db.prepare("SELECT value FROM meta WHERE key = 'daemon_tls'").get() as { value: string } | undefined;
+        const warning = ownCertWarning(tls?.value === "true");
+        if (warning) console.error(warning);
+      }
     }
   },
 });
