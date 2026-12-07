@@ -15,6 +15,7 @@ import { resolveTmux, newTmuxSession } from "../tmux.js";
 import { resolveDaemonEndpoint, daemonRequest, warnIfVersionMismatch } from "../daemon/client.js";
 import { buildMeldUrl, meldLapseNote, mintDeviceToken } from "./meld.js";
 import { spawnedContent } from "../shared/narrative-format.js";
+import type { AgentHistoryEntry } from "../shared/agent-recency.js";
 import { ensureSessionAffinityConfig } from "../session-affinity.js";
 
 /** Extract passthrough args after "--" from process.argv */
@@ -990,6 +991,24 @@ export interface SpawnResult {
   foldPath: string;
   agentType: string;
   role: string;
+}
+
+/** The agent types sessions have been spawned with, most-recent first: the
+ *  order of the Spawn dialog's Agent list, served as the `agents` field of
+ *  `GET /api/spawn-history`. Utility runs (whose `agent_type` is a command
+ *  basename), absorbed history and external sessions are not spawns, so they
+ *  don't count; archived narratives do, as they do for `runHistory`. Nothing
+ *  is stored for it; the narratives are the record. */
+export function agentHistory(db: Database.Database, limit = 30): AgentHistoryEntry[] {
+  return db.prepare(
+    `SELECT agent_type, MAX(created_at) AS last_used, COUNT(*) AS use_count
+     FROM narratives
+     WHERE agent_type IS NOT NULL AND agent_type != ''
+       AND (role IS NULL OR role NOT IN ('utility', 'absorbed', 'external'))
+     GROUP BY agent_type
+     ORDER BY last_used DESC
+     LIMIT ?`,
+  ).all(limit) as AgentHistoryEntry[];
 }
 
 /** Core spawn logic, usable from both CLI and daemon API. */

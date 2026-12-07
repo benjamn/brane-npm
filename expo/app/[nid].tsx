@@ -18,6 +18,7 @@ import { useBrane } from "./_layout";
 import {
   fetchEvents,
   fetchEventsBefore,
+  fetchMediaPaths,
   fetchNarratives,
   fetchNarrative,
   fetchToolUse,
@@ -56,7 +57,8 @@ import { downloadUrl, downloadNameFor } from "@/lib/download";
 import FilesView, { parseRelLink, type FilesViewHandle } from "@/components/FilesView";
 import SpawnDialog from "@/components/SpawnDialog";
 import Lightbox from "@/components/Lightbox";
-import { galleryPaths } from "@shared/lightbox-gallery";
+import VideoPlayer, { type VideoStart } from "@/components/VideoPlayer";
+import { galleryPaths, mergeGallery } from "@shared/lightbox-gallery";
 import CopyButton from "@/components/CopyButton";
 import WikiReader, { type WikiTarget } from "@/components/WikiReader";
 import { protocolReaderTarget, protocolSourceLabel } from "@shared/protocol-names";
@@ -169,31 +171,23 @@ const PayloadThumbnail = memo(function PayloadThumbnail({
 const VIDEO_MAX_W = 320;
 const VIDEO_MAX_H = 240;
 
-/** A video payload, in the browser's own player. `playsInline` keeps iOS from
- *  taking it straight to fullscreen on play; fullscreen is still one tap away
- *  in the native controls. `preload="metadata"` fetches only enough to size
- *  it, by range request (see `src/daemon/payload-serve.ts`), and the `#t=`
- *  media fragment makes iOS paint the first frame instead of a blank box.
- *  The download link beside it is for the file a browser can't play — the
- *  container says nothing about the codec inside — and for keeping it. */
-const PayloadVideo = memo(function PayloadVideo({ uri, filename }: { uri: string; filename: string }) {
+/** A video payload, in brane's own minimal player (`VideoPlayer`): tap to
+ *  play or pause, a thin bar to seek, ⛶ for the lightbox. The download link
+ *  beside it is for the file a browser can't play — the container says
+ *  nothing about the codec inside — and for keeping it. */
+const PayloadVideo = memo(function PayloadVideo({ uri, filename, onExpand }: { uri: string; filename: string; onExpand?: (start: VideoStart) => void }) {
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const scale = dims ? Math.min(VIDEO_MAX_W / dims.w, VIDEO_MAX_H / dims.h, 1) : 1;
   const width = dims ? Math.round(dims.w * scale) : VIDEO_MAX_W;
   const height = dims ? Math.round(dims.h * scale) : Math.round((VIDEO_MAX_W * 9) / 16);
   return (
     <View style={{ gap: 2, alignItems: "flex-start" }}>
-      <video
-        src={`${uri}#t=0.001`}
-        controls
-        playsInline
-        preload="metadata"
-        aria-label={`Attached video ${filename}`}
-        onLoadedMetadata={(e) => {
-          const v = e.currentTarget;
-          if (v.videoWidth > 0 && v.videoHeight > 0) setDims({ w: v.videoWidth, h: v.videoHeight });
-        }}
-        style={{ width, height, maxWidth: "100%", borderRadius: 8, backgroundColor: "#000", display: "block" }}
+      <VideoPlayer
+        uri={uri}
+        label={`Attached video ${filename}`}
+        videoStyle={{ width, height, borderRadius: 8 }}
+        onLoadedSize={(w, h) => setDims({ w, h })}
+        onExpand={onExpand}
       />
       <Pressable
         onPress={() => {
@@ -209,7 +203,7 @@ const PayloadVideo = memo(function PayloadVideo({ uri, filename }: { uri: string
   );
 });
 
-const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPath, conn, selection, palette = 0, onImagePress, onForeignPress, onFilePress, fileHref, onTimestampPress }: { item: NarrativeEvent; nid: string; agentType?: string | null; foldPath?: string | null; conn: ConnectionParams | null; /** The chat's selection, which this bubble watches for its own seq and nothing else — so a tap elsewhere never re-renders it. */ selection: MessageSelection; /** The narrative's 🎨 Recolor salt; 0 is the default palette. */ palette?: number; onImagePress?: (uri: string) => void; onForeignPress?: (nid: string, time: number) => void; onFilePress?: (relativePath: string) => void; fileHref?: (relativePath: string) => string | undefined; onTimestampPress?: (seq: number) => void }) {
+const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPath, conn, selection, palette = 0, onImagePress, onForeignPress, onFilePress, fileHref, onTimestampPress }: { item: NarrativeEvent; nid: string; agentType?: string | null; foldPath?: string | null; conn: ConnectionParams | null; /** The chat's selection, which this bubble watches for its own seq and nothing else — so a tap elsewhere never re-renders it. */ selection: MessageSelection; /** The narrative's 🎨 Recolor salt; 0 is the default palette. */ palette?: number; onImagePress?: (uri: string, start?: VideoStart) => void; onForeignPress?: (nid: string, time: number) => void; onFilePress?: (relativePath: string) => void; fileHref?: (relativePath: string) => string | undefined; onTimestampPress?: (seq: number) => void }) {
   // The one subscription that makes a tap local: this bubble re-renders when
   // *its* seq is selected or deselected, and at no other time.
   const selected = useIsSelected(selection, item.seq);
@@ -283,7 +277,12 @@ const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPa
       {videoPayloads.length > 0 && conn && (
         <View style={styles.payloadsContainer}>
           {videoPayloads.map((path) => (
-            <PayloadVideo key={path} uri={payloadUrl(conn, path)} filename={downloadNameFor(path)} />
+            <PayloadVideo
+              key={path}
+              uri={payloadUrl(conn, path)}
+              filename={downloadNameFor(path)}
+              onExpand={onImagePress && ((start) => onImagePress(payloadUrl(conn, path), start))}
+            />
           ))}
         </View>
       )}
@@ -1246,15 +1245,39 @@ export default function ChatView() {
   }, [visibleTabs]);
   const swipeEnabled = visibleTabs.length === 1;
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  // The images the lightbox can step through: every image payload loaded in
-  // the chat, oldest first. Worked out only while it's open, so a new
-  // arrival costs nothing the rest of the time; older history paged in while
-  // it's open just lengthens the list.
+  // What the lightbox can step through: every image and video in the
+  // narrative, oldest first, including history the chat hasn't loaded. The
+  // daemon lists the paths when the lightbox opens (one small read, no
+  // messages, no images); anything that arrives in the chat after that goes
+  // on the end. Until the list arrives, or if it can't be read, the chat's
+  // loaded media is the gallery. Worked out only while it's open, so a new
+  // arrival costs nothing the rest of the time.
   const lightboxOpen = lightboxUrl !== null;
+  const [mediaPaths, setMediaPaths] = useState<string[] | null>(null);
+  useEffect(() => {
+    if (!lightboxOpen || !conn || !nid) {
+      setMediaPaths(null);
+      return;
+    }
+    let current = true;
+    fetchMediaPaths(conn, nid)
+      .then((paths) => { if (current) setMediaPaths(paths); })
+      .catch((err) => console.warn("[lightbox] media list failed:", err));
+    return () => { current = false; };
+  }, [lightboxOpen, conn, nid]);
   const lightboxGallery = useMemo(
-    () => (lightboxOpen && conn ? galleryPaths(events).map((path) => payloadUrl(conn, path)) : []),
-    [lightboxOpen, events, conn],
+    () => (lightboxOpen && conn
+      ? mergeGallery(mediaPaths, galleryPaths(events)).map((path) => payloadUrl(conn, path))
+      : []),
+    [lightboxOpen, mediaPaths, events, conn],
   );
+  // Where a video opened from the chat's ⛶ was, so the lightbox's player
+  // carries on from there instead of starting over.
+  const [lightboxStart, setLightboxStart] = useState<(VideoStart & { uri: string }) | null>(null);
+  const openLightbox = useCallback((uri: string, start?: VideoStart) => {
+    setLightboxStart(start ? { uri, ...start } : null);
+    setLightboxUrl(uri);
+  }, []);
   const closeLightbox = useCallback(() => setLightboxUrl(null), []);
   const [qrVisible, setQrVisible] = useState(false);
   // Twin dialog opens in place over this narrative — canceling returns here,
@@ -2118,7 +2141,7 @@ export default function ChatView() {
         conn={conn}
         selection={selection}
         palette={palette}
-        onImagePress={setLightboxUrl}
+        onImagePress={openLightbox}
         onForeignPress={handleForeignPress}
         onFilePress={handleFilePress}
         fileHref={resolveFileHref}
@@ -2633,6 +2656,7 @@ export default function ChatView() {
       <Lightbox
         uri={lightboxUrl}
         gallery={lightboxGallery}
+        start={lightboxStart}
         onNavigate={setLightboxUrl}
         onClose={closeLightbox}
       />

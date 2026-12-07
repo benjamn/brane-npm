@@ -245,6 +245,29 @@ export function readEvents(
   return rows.map(toApiEvent);
 }
 
+/**
+ * The payload lists of every event in a narrative that has any, ascending:
+ * what the lightbox's gallery is made from (`galleryPaths`), read without the
+ * content beside it, so listing a long narrative's images costs its payload
+ * column and not its text.
+ */
+export function readPayloadLists(
+  db: Database.Database,
+  narrativeId: string,
+): Array<{ seq: number; payloads: string[] }> {
+  const rows = db
+    .prepare("SELECT seq, payloads FROM events WHERE narrative_id = ? AND payloads IS NOT NULL ORDER BY seq ASC")
+    .all(narrativeId) as Array<{ seq: number; payloads: string }>;
+  const lists: Array<{ seq: number; payloads: string[] }> = [];
+  for (const row of rows) {
+    try {
+      const payloads = JSON.parse(row.payloads);
+      if (Array.isArray(payloads)) lists.push({ seq: row.seq, payloads });
+    } catch { /* ignore, as toApiEvent does */ }
+  }
+  return lists;
+}
+
 export function getMinSeq(db: Database.Database, narrativeId: string): number {
   const row = db
     .prepare("SELECT MIN(seq) as min_seq FROM events WHERE narrative_id = ?")

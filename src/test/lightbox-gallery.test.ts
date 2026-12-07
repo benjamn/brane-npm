@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   galleryPaths,
   galleryPosition,
+  mergeGallery,
   swipeStep,
   keyStep,
   SWIPE_MIN_DX,
@@ -19,15 +20,39 @@ describe("galleryPaths", () => {
     assert.deepEqual(galleryPaths(events), ["a/1.png", "a/2.jpg", "b/3.webp"]);
   });
 
-  test("skips payloads that download rather than render inline", () => {
-    // The same rule MessageBubble uses for thumbnails: a .pdf is a download
-    // chip, not a picture, so it is never a stop in the gallery.
+  test("skips payloads that download rather than show in the chat", () => {
+    // The same rule MessageBubble uses: a .pdf is a download chip, not a
+    // picture, so it is never a stop in the gallery.
     const events = [{ payloads: ["x/report.pdf", "x/shot.png", "x/notes.txt"] }];
     assert.deepEqual(galleryPaths(events), ["x/shot.png"]);
   });
 
+  test("videos are stops too, after their message's images, as the bubble lays them out", () => {
+    const events = [
+      { payloads: ["a/clip.mp4", "a/1.png", "a/notes.txt", "a/2.jpg"] },
+      { payloads: ["b/take.webm"] },
+    ];
+    assert.deepEqual(galleryPaths(events), ["a/1.png", "a/2.jpg", "a/clip.mp4", "b/take.webm"]);
+  });
+
   test("an empty chat is an empty gallery", () => {
     assert.deepEqual(galleryPaths([]), []);
+  });
+});
+
+describe("mergeGallery", () => {
+  test("the daemon's list, then what arrived in the chat since", () => {
+    // The chat has loaded only the newest page (c, d), and e arrived after
+    // the list was read.
+    assert.deepEqual(mergeGallery(["a", "b", "c", "d"], ["c", "d", "e"]), ["a", "b", "c", "d", "e"]);
+  });
+
+  test("without the list, the chat's own media is the gallery", () => {
+    assert.deepEqual(mergeGallery(null, ["c", "d"]), ["c", "d"]);
+  });
+
+  test("an empty list is still a list", () => {
+    assert.deepEqual(mergeGallery([], ["c"]), ["c"]);
   });
 });
 

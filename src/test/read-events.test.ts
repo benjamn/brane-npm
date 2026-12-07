@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createTestDb } from "./helpers.js";
-import { appendEvent, readEvents } from "../db/events.js";
+import { appendEvent, readEvents, readPayloadLists } from "../db/events.js";
 
 /**
  * Populate a narrative with N events labeled msg-0 through msg-(N-1).
@@ -273,5 +273,33 @@ describe("readEvents", () => {
         assert.ok(events[i].seq > events[i - 1].seq);
       }
     });
+  });
+});
+
+describe("readPayloadLists", () => {
+  it("returns only events with payloads, ascending, and only for this narrative", () => {
+    const db = createTestDb();
+    appendEvent(db, "n1", "narration", { content: "no payloads" });
+    appendEvent(db, "n1", "narration", { content: "one", payloads: ["n1/a.png"] });
+    appendEvent(db, "n2", "narration", { content: "elsewhere", payloads: ["n2/x.png"] });
+    appendEvent(db, "n1", "human_signal", { content: "two", payloads: ["n1/b.mp4", "n1/c.pdf"] });
+    assert.deepEqual(readPayloadLists(db, "n1"), [
+      { seq: 2, payloads: ["n1/a.png"] },
+      { seq: 3, payloads: ["n1/b.mp4", "n1/c.pdf"] },
+    ]);
+  });
+
+  it("skips a row whose payloads column doesn't parse, as reading events does", () => {
+    const db = createTestDb();
+    appendEvent(db, "n1", "narration", { content: "good", payloads: ["n1/a.png"] });
+    appendEvent(db, "n1", "narration", { content: "bad", payloads: ["n1/b.png"] });
+    db.prepare("UPDATE events SET payloads = ? WHERE narrative_id = ? AND seq = ?").run("[not json", "n1", 2);
+    assert.deepEqual(readPayloadLists(db, "n1"), [{ seq: 1, payloads: ["n1/a.png"] }]);
+  });
+
+  it("is empty for a narrative with no payloads", () => {
+    const db = createTestDb();
+    appendEvent(db, "n1", "narration", { content: "text" });
+    assert.deepEqual(readPayloadLists(db, "n1"), []);
   });
 });

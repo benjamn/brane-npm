@@ -11,7 +11,7 @@ import { hostname as osHostname, userInfo as osUserInfo, homedir } from "node:os
 import { gzip } from "node:zlib";
 import { pipeline } from "node:stream";
 import type Database from "better-sqlite3";
-import { readEventsSince, readEventsBefore, readEvents, appendEvent, getMaxSeq, getMinSeq, type NarrativeEvent } from "../db/events.js";
+import { readEventsSince, readEventsBefore, readEvents, readPayloadLists, appendEvent, getMaxSeq, getMinSeq, type NarrativeEvent } from "../db/events.js";
 import {
   recordMentions,
   pendingMentions,
@@ -75,13 +75,14 @@ import { DbTokenStore, bootstrapTokens, legacyTokenWarning, parseTokenHashes, li
 import { closeSocketsOf, forgetSelfRoute, listTokensRoute, socketOwners, retireTokens } from "./token-routes.js";
 import { getConfig, resolveAppHost } from "../commands/config.js";
 import { parsePublicUrl, relyingPartyFor } from "../public-url.js";
-import { doSpawn, buildGooseExtensionArg, reestablishMcpConfigArgs, braneTmuxEnv, ensureHookConfig, resolveAgentCommand, LIVE_LOOP_PROMPT, codexReviveArgs, codexSupportsNoDaemon, kickoffPrompt } from "../commands/spawn.js";
+import { doSpawn, agentHistory, buildGooseExtensionArg, reestablishMcpConfigArgs, braneTmuxEnv, ensureHookConfig, resolveAgentCommand, LIVE_LOOP_PROMPT, codexReviveArgs, codexSupportsNoDaemon, kickoffPrompt } from "../commands/spawn.js";
 import { ensureSessionAffinityConfig } from "../session-affinity.js";
 import { revivedContent, restartedContent } from "../shared/narrative-format.js";
 import { parseRecolorSalt } from "../shared/speaker-color.js";
 import { parseSeqModeParam, parseSeqParam } from "../shared/export-selection.js";
 import { payloadResponse } from "./payload-serve.js";
 import { VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
+import { galleryPaths } from "../shared/lightbox-gallery.js";
 import { doRun, runHistory } from "../commands/run.js";
 import { runAbsorb, AbsorbInputError, type AbsorbEvent, type AbsorbRequest } from "../absorb/run.js";
 import { surveyAbsorbSources } from "../absorb/sources.js";
@@ -1931,6 +1932,17 @@ export async function startServer(config: DaemonConfig): Promise<void> {
       return;
     }
 
+    // Route: GET /api/narratives/:id/media — every image and video payload in
+    // the narrative, in the order the chat shows them: the lightbox's gallery,
+    // which must reach past the pages the chat has loaded. Paths, not events,
+    // so a narrative of ten thousand messages answers from its payload column.
+    const mediaMatch = path.match(/^\/api\/narratives\/([^/]+)\/media$/);
+    if (mediaMatch && req.method === "GET") {
+      const narrativeId = mediaMatch[1];
+      sendJson(res, 200, { nid: narrativeId, paths: galleryPaths(readPayloadLists(db, narrativeId)) });
+      return;
+    }
+
     // Route: GET /api/narratives/:id/tool_uses — tool-call rows. Two distinct
     // queries behind one path, chosen by whether `since_rev` is present:
     //
@@ -2533,7 +2545,8 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     // Route: GET /api/spawn-history
     // Returns recently-used launch_args strings (JSON-encoded string[]),
     // deduplicated, most-recent first. Used by the spawn dialog to offer
-    // recent CLI args as quick-fill choices.
+    // recent CLI args as quick-fill choices. `agents` is agentHistory(): the
+    // agent types spawned, most-recent first, which orders the Agent list.
     if (path === "/api/spawn-history" && req.method === "GET") {
       const rows = db.prepare(
         `SELECT launch_args, MAX(created_at) AS last_used, COUNT(*) AS use_count
@@ -2552,7 +2565,7 @@ export async function startServer(config: DaemonConfig): Promise<void> {
           return [];
         }
       });
-      sendJson(res, 200, { history });
+      sendJson(res, 200, { history, agents: agentHistory(db) });
       return;
     }
 

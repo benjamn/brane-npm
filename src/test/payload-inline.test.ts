@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { isInlinePayload, isVideoPayload, servesPayloadInline, attachmentDisposition } from "../shared/payload-inline.js";
+import { isInlinePayload, isVideoPayload, isVideoPayloadUrl, servesPayloadInline, attachmentDisposition } from "../shared/payload-inline.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -46,9 +46,17 @@ describe("isVideoPayload", () => {
   });
 
   test("a video is not an inline payload", () => {
-    // The lightbox steps through inline payloads, and the export embeds each
-    // one as a data URI; a video belongs in neither.
+    // The export embeds each inline payload as a data URI; a video doesn't
+    // belong there.
     for (const p of ["a.mp4", "a.mov", "a.webm"]) assert.equal(isInlinePayload(p), false, p);
+  });
+
+  test("a payload URL is judged by its path, not its token or fragment", () => {
+    // The lightbox decides image versus player from the URL it was handed,
+    // which carries ?token= (and a token may hold a dot).
+    assert.equal(isVideoPayloadUrl("https://h:1/api/payloads/n/1_0.mp4?token=a.b.png"), true);
+    assert.equal(isVideoPayloadUrl("https://h:1/api/payloads/n/1_0.png?token=a.mp4"), false);
+    assert.equal(isVideoPayloadUrl("https://h:1/api/payloads/n/1_0.webm#t=0.001"), true);
   });
 
   test("raw streams and the like are still files", () => {

@@ -121,6 +121,7 @@ until someone lists it. An agent also may not revive or prompt a
 | `GET` | `/api/narratives/recent?since=&search=&status=&fold=&limit=&archived=1&brane_ids=` | Recently active narratives — the browse half of the `narrative_info` MCP tool; every brane unless `brane_ids` scopes it |
 | `PATCH` | `/api/narratives/:id/archive` | Archive/unarchive a narrative; archiving a running one is a 409 (`src/daemon/archive-gate.ts`) |
 | `GET` | `/api/narratives/:id/events?after=N&before=S&tail=T` | Fetch events with cursor-based query |
+| `GET` | `/api/narratives/:id/media` | Every image and video payload path in the narrative, in chat order: the lightbox's gallery, past the pages the chat has loaded. Paths only, read from the payload column. Closed to agents |
 | `POST` | `/api/narratives/:id/signal` | Send operator signal (supports payloads). `source` is stamped from the token (`web` for a device, `local` for this account); a `source` in the body is ignored, and an agent's token is refused (`src/daemon/signal-source.ts`) |
 | `GET` | `/api/narratives/:id/export?format=html[&palette=N][&seqs=A,B,C][&seqs_mode=except]` | Conversation as a standalone HTML document; `palette` is the device's 🎨 Recolor salt, so foreign speakers wear the hues the operator sees, `seqs` is the chat's message selection, and `seqs_mode=except` exports its complement — see [Export Scope](export-scope.md) |
 | `GET` | `/api/payloads/:nid/:filename` | Serve stored payload files (immutable, cached, `Range` for media seeking; images and videos inline, the rest as attachments — `src/daemon/payload-serve.ts`) |
@@ -130,7 +131,7 @@ until someone lists it. An agent also may not revive or prompt a
 | `POST` | `/api/folds` | Register a fold (`{ path, brane_id? }`) — idempotent; see [Folds API](#folds-api) for who may register what |
 | `PATCH` | `/api/folds/archive` | Soft-hide/unhide a fold (`{ path, archived }`) — never deletes the row |
 | `POST` | `/api/spawn` | Spawn agent (`{ agent, fold_path, role?, model?, re?, extra_args?, terminal_size? }`) — used by both the web app and `brane spawn` |
-| `GET` | `/api/spawn-history` | Recent distinct `launch_args`, most-recent first (spawn dialog quick-fill) |
+| `GET` | `/api/spawn-history` | Recent distinct `launch_args`, most-recent first (spawn dialog quick-fill), and `agents`: the agent types spawned, most-recent first (`agentHistory()`), which orders the dialog's Agent list and picks its default; derived from `narratives`, nothing stored |
 | `POST` | `/api/run` | Run non-agent command (`{ command, fold_path, terminal_size? }`) |
 | `GET` | `/api/run-history` | Commands utility sessions have run before (by basename), most-recent first — the spawn dialog's Utility list; derived from `narratives`, nothing stored |
 | `POST` | `/api/daemon/restart` | Restart in place (`{ port? }` → 202 `{ pid, port }`, then shutdown): the daemon starts its own successor and hands it the claim — see [Starting and stopping](#starting-and-stopping). Over `daemon.sock` from the shell or an agent (`/rrr`); refused (403) to a device, and a new `port` to anything but the shell |

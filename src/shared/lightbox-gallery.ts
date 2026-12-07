@@ -1,35 +1,51 @@
 /**
- * The lightbox's gallery: which images sit either side of the one open.
+ * The lightbox's gallery: which images and videos sit either side of the one
+ * open.
  *
- * Tapping a chat image opens it full-screen, and from there the operator
- * steps to its neighbors without closing. "Neighbors" means every inline
- * payload in the chat's loaded events, in the order the chat shows them —
- * oldest first, and within a message in the order its thumbnails are laid
- * out — so the sequence carries straight across message boundaries. Older
- * history paged in while the lightbox is open simply lengthens the list.
+ * Tapping a chat image (or a video's ⛶) opens it full-screen, and from there
+ * the operator steps to its neighbors without closing. "Neighbors" means
+ * every image and video payload in the narrative, in the order the chat
+ * shows them — oldest first, and within a message in the order its payloads
+ * are laid out — so the sequence carries straight across message boundaries.
+ *
+ * The whole narrative, not just the pages the chat has loaded: the daemon
+ * lists every one (`GET /api/narratives/:id/media`, which runs `galleryPaths`
+ * over the narrative's payload lists), and `mergeGallery` adds what has
+ * arrived in the chat since that list was read. The lightbox needs a
+ * payload's URL, never its message, so nothing is paged into the chat.
  *
  * Pure, so the stepping rules are pinned by `src/test/lightbox-gallery.test.ts`
  * rather than by a browser.
  */
 
-import { isInlinePayload } from "./payload-inline.js";
+import { isInlinePayload, isVideoPayload } from "./payload-inline.js";
 
 /** The slice of an event the gallery reads. */
 export interface GalleryEvent {
   payloads?: string[] | null;
 }
 
-/** Every inline (image) payload path in `events`, in display order: the
- *  same filter `MessageBubble` applies to decide what is a thumbnail. */
+/** Every image and video payload path in `events`, in display order: what
+ *  `MessageBubble` shows as a thumbnail or a player rather than a download.
+ *  (A message lays out its images before its videos, and so does this.) */
 export function galleryPaths(events: readonly GalleryEvent[]): string[] {
   const paths: string[] = [];
   for (const event of events) {
     if (!event.payloads) continue;
-    for (const path of event.payloads) {
-      if (isInlinePayload(path)) paths.push(path);
-    }
+    paths.push(...event.payloads.filter(isInlinePayload), ...event.payloads.filter(isVideoPayload));
   }
   return paths;
+}
+
+/** The narrative's whole gallery as the daemon listed it (`full`, or `null`
+ *  before it arrives or when it couldn't be read), plus whatever the chat
+ *  has loaded that the list doesn't hold yet: media that arrived after it
+ *  was read, which is newer than everything in it, so it goes on the end.
+ *  Without the list, the chat's own loaded media is the gallery. */
+export function mergeGallery(full: readonly string[] | null, loaded: readonly string[]): string[] {
+  if (!full) return [...loaded];
+  const have = new Set(full);
+  return [...full, ...loaded.filter((p) => !have.has(p))];
 }
 
 /** Where `current` sits in `gallery`, and what lies either side of it.

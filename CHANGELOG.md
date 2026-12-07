@@ -7,6 +7,27 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.21 - 2026-12-07
+
+A lightbox that reaches every image and video in a narrative, a quieter
+video player, and a Spawn dialog that remembers the agent you used last.
+
+- The lightbox steps through every image and video in the narrative,
+  not only those in the messages the chat has loaded, so swiping back
+  from the newest image reaches the first
+  ([#706](https://github.com/benjamn/brane/pull/706)).
+- Videos open in the lightbox, and play in a minimal player in place of
+  the browser's controls: tap to play or pause, a thin bar to seek, and
+  ⛶ for the lightbox from the chat or full screen from the lightbox
+  ([#706](https://github.com/benjamn/brane/pull/706)).
+- The lightbox has no arrow buttons: step with a swipe, a tap near
+  either edge, or ←/→
+  ([#706](https://github.com/benjamn/brane/pull/706)).
+- The Spawn dialog lists agents most recently used first and picks the
+  first one, as it already does for folders and utility commands. Twin
+  does the same, where it used to pick `claude`
+  ([#707](https://github.com/benjamn/brane/pull/707)).
+
 ## 0.3.20 - 2026-12-06
 
 A daemon can sit behind `tailscale serve`, for macOS accounts that

@@ -1,16 +1,24 @@
 import { useEffect, useRef } from "react";
 import { View, Text, Image, Pressable, Modal, StyleSheet, Platform } from "react-native";
 import { galleryPosition, swipeStep, keyStep, TAP_SLOP } from "@shared/lightbox-gallery";
+import { isVideoPayloadUrl as isVideoUrl } from "@shared/payload-inline";
+import VideoPlayer, { type VideoStart } from "./VideoPlayer";
 
 /**
- * A full-screen image, and a way to step to the images either side of it.
+ * A full-screen image or video, and a way to step to the ones either side.
  *
- * `gallery` is the ordered list the open image belongs to (for the chat,
- * every image payload loaded, oldest first: `galleryPaths`). When `uri` is
- * in it, ‹ / › buttons, the ← / → keys and a horizontal swipe move to its
- * neighbors without closing, and a counter says where you are. An image
- * that isn't in the gallery (one opened from the Files view) shows alone,
- * as the lightbox always did.
+ * `gallery` is the ordered list the open item belongs to (for the chat,
+ * every image and video in the narrative, oldest first: see
+ * `src/shared/lightbox-gallery.ts`). When `uri` is in it, a horizontal swipe,
+ * a tap on the left or right edge, and the ← / → keys move to its neighbors
+ * without closing, and a counter says where you are. There are no arrow
+ * buttons: they covered the picture. An image that isn't in the gallery (one
+ * opened from the Files view) shows alone, as the lightbox always did.
+ *
+ * A video plays in `VideoPlayer`, the chat's own minimal player, larger: a
+ * tap on it plays or pauses rather than closing, and dragging its bar seeks
+ * rather than swiping, and its ⛶ is the browser's own full screen. It sits
+ * over the backdrop rather than in it, so a tap beside it still closes. Stepping away unmounts it, which stops it.
  *
  * Tapping anywhere else closes it, and so does Esc (RNW's `Modal` maps it to
  * `onRequestClose`). The backdrop is a surface, not a control, so it stays
@@ -19,12 +27,15 @@ import { galleryPosition, swipeStep, keyStep, TAP_SLOP } from "@shared/lightbox-
 export default function Lightbox({
   uri,
   gallery,
+  start,
   onNavigate,
   onClose,
 }: {
   /** The image to show; `null` closes the lightbox. */
   uri: string | null;
   gallery: readonly string[];
+  /** Where a video opened from the chat's ⛶ was, so it carries on here. */
+  start?: (VideoStart & { uri: string }) | null;
   onNavigate: (uri: string) => void;
   onClose: () => void;
 }) {
@@ -38,6 +49,8 @@ export default function Lightbox({
     if (Platform.OS !== "web" || uri === null) return;
     const handler = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      // A focused scrubber keeps its arrows: there they seek.
+      if ((e.target as HTMLElement | null)?.tagName === "INPUT") return;
       const step = keyStep(e.key);
       if (step === 0) return;
       e.preventDefault();
@@ -49,16 +62,17 @@ export default function Lightbox({
     return () => window.removeEventListener("keydown", handler, true);
   }, [uri, prev, next, onNavigate]);
 
-  // Fetch the neighbors ahead of time, so a step shows the image at once
-  // rather than a black screen while it downloads.
+  // Fetch the neighboring images ahead of time, so a step shows the image at
+  // once rather than a black screen while it downloads. Never a video: that
+  // would download the whole file; its player fetches only its metadata.
   useEffect(() => {
     for (const neighbor of [prev, next]) {
-      if (neighbor) Image.prefetch(neighbor).catch(() => {});
+      if (neighbor && !isVideoUrl(neighbor)) Image.prefetch(neighbor).catch(() => {});
     }
   }, [prev, next]);
 
   // A touch that travelled is a swipe (or an abandoned one), never a tap: it
-  // must not also close the lightbox or press an arrow. Judged during the
+  // must not also close the lightbox or step from an edge. Judged during the
   // move, so it's settled before any press fires on release.
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const movedRef = useRef(false);
@@ -93,12 +107,13 @@ export default function Lightbox({
   };
 
   const inGallery = index >= 0 && count > 1;
+  const video = uri !== null && isVideoUrl(uri);
 
   return (
     <Modal visible={uri !== null} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.root} {...touchHandlers}>
         <Pressable style={styles.backdrop} tabIndex={-1} onPress={ifTapped(onClose)}>
-          {uri && (
+          {uri && !video && (
             <Image
               source={{ uri }}
               aria-label={inGallery ? `Image ${index + 1} of ${count}` : "Image"}
@@ -106,31 +121,46 @@ export default function Lightbox({
               resizeMode="contain"
             />
           )}
+          {video && <View style={styles.image} />}
           <Text style={styles.caption} aria-live="polite">
-            {inGallery ? `${index + 1} / ${count} · Tap to close` : "Tap anywhere to close"}
+            {`${inGallery ? `${index + 1} / ${count} · ` : ""}${video ? "Tap outside to close" : inGallery ? "Tap to close" : "Tap anywhere to close"}`}
           </Text>
         </Pressable>
-        {prev && (
-          <Pressable
-            role="button"
-            aria-label="Previous image"
-            style={[styles.arrow, styles.arrowLeft]}
-            onPress={ifTapped(() => onNavigate(prev))}
-          >
-            <Text style={styles.arrowText}>‹</Text>
-          </Pressable>
+        {/* Tap an edge to step. Invisible, so nothing covers the picture;
+            under the video layer, so a tap on a video plays it and its bar
+            still seeks. At either end of the gallery the edge does nothing
+            rather than close. */}
+        {inGallery && (
+          <>
+            <Pressable
+              role="button"
+              aria-label="Previous"
+              aria-disabled={!prev}
+              style={[styles.edge, styles.edgeLeft]}
+              onPress={ifTapped(() => { if (prev) onNavigate(prev); })}
+            />
+            <Pressable
+              role="button"
+              aria-label="Next"
+              aria-disabled={!next}
+              style={[styles.edge, styles.edgeRight]}
+              onPress={ifTapped(() => { if (next) onNavigate(next); })}
+            />
+          </>
         )}
-        {next && (
-          <Pressable
-            role="button"
-            aria-label="Next image"
-            style={[styles.arrow, styles.arrowRight]}
-            onPress={ifTapped(() => onNavigate(next))}
-          >
-            <Text style={styles.arrowText}>›</Text>
-          </Pressable>
+        {uri && video && (
+          <View pointerEvents="box-none" style={styles.videoLayer}>
+            <VideoPlayer
+              key={uri}
+              uri={uri}
+              label={inGallery ? `Video ${index + 1} of ${count}` : "Video"}
+              videoStyle={{ maxWidth: "calc(100vw - 16px)", maxHeight: "82vh" }}
+              fullscreen
+              startAt={start?.uri === uri ? start : null}
+            />
+          </View>
         )}
-        <Pressable role="button" aria-label="Close image" style={styles.close} onPress={onClose}>
+        <Pressable role="button" aria-label="Close" style={styles.close} onPress={onClose}>
           <Text style={styles.closeText}>✕</Text>
         </Pressable>
       </View>
@@ -153,33 +183,35 @@ const styles = StyleSheet.create({
     width: "100%",
     height: "92%",
   },
+  // Where a video sits: over the backdrop, centered above the caption, and
+  // letting taps beside it through to the backdrop (`box-none`).
+  videoLayer: {
+    position: "absolute",
+    top: 8,
+    left: 8,
+    right: 8,
+    bottom: 48,
+    justifyContent: "center",
+    alignItems: "center",
+  },
   caption: {
     color: "#888",
     fontSize: 14,
     marginTop: 20,
   },
-  arrow: {
+  // The tap targets for stepping: the outer fifth of the screen each side,
+  // full height. Drawn as nothing.
+  edge: {
     position: "absolute",
-    top: "50%",
-    marginTop: -40,
-    width: 48,
-    height: 80,
-    borderRadius: 8,
-    justifyContent: "center",
-    alignItems: "center",
-    backgroundColor: "rgba(40, 40, 40, 0.6)",
+    top: 0,
+    bottom: 0,
+    width: "20%",
   },
-  arrowLeft: {
-    left: 8,
+  edgeLeft: {
+    left: 0,
   },
-  arrowRight: {
-    right: 8,
-  },
-  arrowText: {
-    color: "#ddd",
-    fontSize: 40,
-    lineHeight: 44,
-    marginTop: -4,
+  edgeRight: {
+    right: 0,
   },
   close: {
     position: "absolute",

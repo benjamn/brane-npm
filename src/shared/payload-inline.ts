@@ -16,10 +16,10 @@
  * that reaches a browser some other way still cannot become a page.
  *
  * Videos are their own table, not more rows in the image one, because the
- * image table has two more readers that must not see them: the lightbox
- * steps through images only, and the HTML export embeds each image as a
- * data URI, which for a video would be megabytes in the file. To both of
- * those a video is still a file.
+ * image table has another reader that must not see them: the HTML export
+ * embeds each image as a data URI, which for a video would be megabytes in
+ * the file. To the export a video is still a file. (The lightbox steps
+ * through both, `src/shared/lightbox-gallery.ts`.)
  */
 
 /** The extensions the app renders inline, with the type each is served and
@@ -71,10 +71,16 @@ export function isInlinePayload(path: string): boolean {
 }
 
 /** Whether this payload plays in the chat's `<video>` rather than
- *  downloading. Not an inline payload in the sense above: the lightbox and
- *  the export still treat it as a file. */
+ *  downloading. Not an inline payload in the sense above: the export still
+ *  treats it as a file. */
 export function isVideoPayload(path: string): boolean {
   return payloadExtname(path) in VIDEO_PAYLOAD_MIME;
+}
+
+/** Whether a payload *URL* is a video: by its path, never the `?token=` or
+ *  fragment after it, which could hold a dot of their own. */
+export function isVideoPayloadUrl(url: string): boolean {
+  return isVideoPayload(url.split(/[?#]/)[0]);
 }
 
 /** Whether the daemon may serve this payload without

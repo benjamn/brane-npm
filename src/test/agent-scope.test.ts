@@ -197,6 +197,8 @@ const CLOSED_TO_AGENTS = new Set([
   "POST /api/folds",
   "PATCH /api/folds/archive",
   "PATCH /api/narratives/:/archive",
+  // The app's lightbox gallery. An agent reads the events themselves.
+  "GET /api/narratives/:/media",
   "POST /api/narratives/:/signal",
   "POST /api/presence/cancel",
   "POST /api/verify/end",

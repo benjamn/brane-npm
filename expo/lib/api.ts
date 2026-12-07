@@ -18,6 +18,8 @@ import {
 } from "@shared/api-request";
 import { daemonFromHash, withoutConnectionHash, withoutConnectionParams } from "@shared/view-url";
 import type { ProtocolNamespace } from "@shared/protocol-names";
+import type { AgentHistoryEntry } from "@shared/agent-recency";
+export type { AgentHistoryEntry } from "@shared/agent-recency";
 import { formatSeqModeParam, formatSeqParam, type SeqSelectionMode } from "@shared/export-selection";
 import { verificationRefusal, type StatusVerification, type VerificationKind } from "@shared/verification-hop";
 import {
@@ -581,6 +583,19 @@ export async function fetchEventsBefore(
   return res.json();
 }
 
+/** Every image and video payload path in the narrative, oldest first: the
+ *  lightbox's gallery, reaching past the pages the chat has loaded
+ *  (`src/shared/lightbox-gallery.ts`). */
+export async function fetchMediaPaths(conn: ConnectionParams, nid: string): Promise<string[]> {
+  const res = await fetchWithTimeout(
+    apiUrl(conn, `/api/narratives/${nid}/media`),
+    { headers: NO_HEADERS },
+  );
+  if (!res.ok) throw new Error(`Media ${res.status}`);
+  const data = (await res.json()) as { paths?: string[] };
+  return Array.isArray(data.paths) ? data.paths : [];
+}
+
 export async function sendSignal(
   conn: ConnectionParams,
   nid: string,
@@ -676,15 +691,17 @@ export interface SpawnHistoryEntry {
   use_count: number;
 }
 
+/** Recent launch args (`history`) and the agent types spawned, most-recent
+ *  first (`agents`; empty from a daemon too old to send it). */
 export async function fetchSpawnHistory(
   conn: ConnectionParams,
-): Promise<SpawnHistoryEntry[]> {
+): Promise<{ history: SpawnHistoryEntry[]; agents: AgentHistoryEntry[] }> {
   const res = await fetchWithTimeout(apiUrl(conn, "/api/spawn-history"), {
     headers: NO_HEADERS,
   });
   if (!res.ok) throw new Error(`Spawn history ${res.status}`);
   const data = await res.json();
-  return data.history;
+  return { history: data.history ?? [], agents: Array.isArray(data.agents) ? data.agents : [] };
 }
 
 export interface FoldInfo {

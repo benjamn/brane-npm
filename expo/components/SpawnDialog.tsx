@@ -24,9 +24,8 @@ import {
   type FoldInfo,
   type SpawnHistoryEntry,
 } from "@/lib/api";
+import { AGENT_TYPES, agentsByRecency } from "@shared/agent-recency";
 import ContextMenu from "./ContextMenu";
-
-const AGENT_TYPES = ["claude", "gemini", "goose", "copilot", "cline", "codex", "crush", "amp"] as const;
 
 /** The Utility dropdown's escape hatch: type a command no utility session has
  *  run yet. Empty, which no history entry can be (`runHistory` excludes it). */
@@ -102,8 +101,19 @@ export interface SpawnDialogProps {
  */
 export default function SpawnDialog({ visible, conn, re, defaultFoldPath, initialMode = "agent", onClose, onSpawned }: SpawnDialogProps) {
   const [mode, setMode] = useState<SpawnMode>("agent");
-  const [selectedAgent, setSelectedAgent] = useState<string>("claude");
+  // The Agent list, most recently spawned first (spawn history's `agents`);
+  // AGENT_TYPES' own order until that arrives, and for agents never used.
+  const [agents, setAgents] = useState<string[]>([...AGENT_TYPES]);
+  // The same list as a ref, so each open can default to its first entry, the
+  // order the operator will see, before the fresh history lands. Resetting to
+  // AGENT_TYPES[0] instead showed the last order with `claude` selected, and
+  // a quick Spawn in that window started the wrong agent.
+  const agentsRef = useRef<string[]>([...AGENT_TYPES]);
+  const [selectedAgent, setSelectedAgent] = useState<string>(AGENT_TYPES[0]);
   const [otherAgent, setOtherAgent] = useState<string>("");
+  // Set once the operator picks or types an agent, so spawn history arriving
+  // late never swaps the default out from under them (as utilityTouched).
+  const agentTouched = useRef(false);
   const [utilities, setUtilities] = useState<string[]>([]);
   const [selectedUtility, setSelectedUtility] = useState<string>(OTHER_UTILITY);
   const [otherUtility, setOtherUtility] = useState<string>("");
@@ -168,7 +178,8 @@ export default function SpawnDialog({ visible, conn, re, defaultFoldPath, initia
     wasVisible.current = true;
     setRole(re ? "twin" : "worker");
     setMode(initialMode);
-    setSelectedAgent("claude");
+    setSelectedAgent(agentsRef.current[0]);
+    agentTouched.current = false;
     setOtherAgent("");
     setSpawnError(null);
     setSelectedUtility(OTHER_UTILITY);
@@ -188,9 +199,23 @@ export default function SpawnDialog({ visible, conn, re, defaultFoldPath, initia
           setFoldPath(pickFold(flds, null));
         })
         .catch(() => setFolds([]));
+      // The most recently spawned agent leads the list and is the default.
       fetchSpawnHistory(conn)
-        .then(setRecentArgs)
-        .catch(() => setRecentArgs([]));
+        .then(({ history, agents: used }) => {
+          setRecentArgs(history);
+          const ordered = agentsByRecency(AGENT_TYPES, used);
+          agentsRef.current = ordered;
+          setAgents(ordered);
+          if (!agentTouched.current) setSelectedAgent(ordered[0]);
+        })
+        .catch(() => {
+          // No history from this daemon: the fixed order, not the order the
+          // last daemon (or the last open) left behind.
+          setRecentArgs([]);
+          agentsRef.current = [...AGENT_TYPES];
+          setAgents(agentsRef.current);
+          if (!agentTouched.current) setSelectedAgent(AGENT_TYPES[0]);
+        });
       // Utilities are whatever utility sessions have run before, most recent first; the
       // most recent is the default. With no history, "Other…" is all there is.
       fetchRunHistory(conn)
@@ -365,10 +390,13 @@ export default function SpawnDialog({ visible, conn, re, defaultFoldPath, initia
             ) : (
               <select
                 value={selectedAgent}
-                onChange={(e) => setSelectedAgent(e.target.value)}
+                onChange={(e) => {
+                  agentTouched.current = true;
+                  setSelectedAgent(e.target.value);
+                }}
                 style={nativeSelectStyle}
               >
-                {AGENT_TYPES.map((agent) => (
+                {agents.map((agent) => (
                   <option key={agent} value={agent}>{agent}</option>
                 ))}
                 <option value={OTHER_AGENT}>Other…</option>

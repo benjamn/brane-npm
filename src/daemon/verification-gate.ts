@@ -84,6 +84,7 @@ export const FREE_ROUTES: readonly string[] = [
   "GET /api/narratives/recent",
   "GET /api/narratives/:id",
   "GET /api/narratives/:id/events",
+  "GET /api/narratives/:id/media",
   "GET /api/narratives/:id/export",
   "GET /api/narratives/:id/tool_uses",
   "GET /api/narratives/:id/tool_uses/:key",
