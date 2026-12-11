@@ -64,6 +64,11 @@ export const AGENT_ROUTES: readonly string[] = [
   "POST /api/daemon/restart",
   // Bound to the token's own narrative where the upgrade is handled.
   "GET /ws/mcp",
+  // `brane watch` (docs/watch.md): an agent arms a watch in its own
+  // narrative only, and lists and stops its own (src/daemon/watch-routes.ts).
+  "POST /api/watches",
+  "GET /api/watches",
+  "POST /api/watches/:id/stop",
 ];
 
 /** What an agent is told when a route is closed to it. */

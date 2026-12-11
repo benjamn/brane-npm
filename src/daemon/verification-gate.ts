@@ -114,6 +114,16 @@ export const FREE_ROUTES: readonly string[] = [
   "POST /api/cost/backfill",
   "POST /api/cost/reprice",
   "POST /api/hooks/tool-use",
+  // Watches (docs/watch.md). The process's own routes carry its watch's
+  // secret, not a token, and are answered before the token check. Arming
+  // and stopping refuse a device token outright (a phone cannot run the
+  // command), so only agents and the shell, which are never gated, act.
+  "GET /api/watches",
+  "POST /api/watches",
+  "POST /api/watches/:id/stop",
+  "POST /api/watches/:id/output",
+  "POST /api/watches/:id/finish",
+  "GET /api/watches/:id/hold",
   // Verification's own routes, and a device's cancel of a presence prompt.
   // `begin` hands the caller's own token an approval; the page's routes
   // carry that approval, not a token, and are answered before the token

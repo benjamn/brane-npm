@@ -20,7 +20,7 @@ export interface ToolUseRow {
   decided_by: string | null;
   decided_at: number | null;
   decision_note: string | null;
-  source: "hook" | "session_log" | "absorb";
+  source: "hook" | "session_log" | "absorb" | "watch";
   agent_type: string | null;
   parent_id: string | null;
 }

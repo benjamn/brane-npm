@@ -551,6 +551,34 @@ export function applyMigrations(db: Database.Database): void {
     )
   `);
   db.exec("CREATE INDEX IF NOT EXISTS protocol_approvals_path ON protocol_approvals (path)");
+  // Watches (src/db/watches.ts, docs/watch.md): a command `brane watch` runs
+  // for an agent, whose end lands as one event in `narrative_id`. The row in
+  // `tool_uses` is what the app shows; this is the watch's own state and its
+  // credential, a secret kept by hash only that works for this one watch
+  // while it runs. Ended, never deleted.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS watches (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      narrative_id TEXT NOT NULL,
+      armed_by     TEXT NOT NULL,
+      label        TEXT,
+      command      TEXT NOT NULL,
+      until_re     TEXT,
+      timeout_ms   INTEGER NOT NULL,
+      secret_hash  TEXT NOT NULL UNIQUE,
+      log_path     TEXT,
+      armed_at     INTEGER NOT NULL,
+      deadline_at  INTEGER NOT NULL,
+      ended_at     INTEGER,
+      end_kind     TEXT,
+      exit_code    INTEGER,
+      signal       TEXT,
+      ended_by     TEXT,
+      last_line    TEXT,
+      event_seq    INTEGER
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS watches_running ON watches (ended_at, narrative_id)");
 }
 
 /** Carry provider-only `absorb_messages` / `absorb_files` rows (the shape

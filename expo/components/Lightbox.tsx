@@ -16,9 +16,10 @@ import VideoPlayer, { type VideoStart } from "./VideoPlayer";
  * opened from the Files view) shows alone, as the lightbox always did.
  *
  * A video plays in `VideoPlayer`, the chat's own minimal player, larger: a
- * tap on it plays or pauses rather than closing, and dragging its bar seeks
- * rather than swiping, and its ⛶ is the browser's own full screen. It sits
- * over the backdrop rather than in it, so a tap beside it still closes. Stepping away unmounts it, which stops it.
+ * tap on it plays or pauses rather than closing, dragging along its bottom
+ * edge seeks rather than swiping, and its ⛶ is the browser's own full
+ * screen. It sits over the backdrop rather than in it, so a tap beside it
+ * still closes. Stepping away unmounts it, which stops it.
  *
  * Tapping anywhere else closes it, and so does Esc (RNW's `Modal` maps it to
  * `onRequestClose`). The backdrop is a surface, not a control, so it stays

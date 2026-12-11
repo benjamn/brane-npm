@@ -1,6 +1,6 @@
 {
   "name": "brane",
-  "version": "0.3.21",
+  "version": "0.3.22",
   "description": "Userspace daemon and CLI for narrative agent sessions",
   "keywords": [
     "agents",

@@ -61,6 +61,8 @@ import { approvalRequest, approvalScopeFrom, approveProtocolRoute, protocolAppro
 import { TokenRing, type AuthResult, type TokenRecord } from "./token-ring.js";
 import { signalEventFields, signalStanding } from "./signal-source.js";
 import { AGENT_LOOPBACK_REFUSAL, AGENT_REVIVE_REFUSAL, agentRefusal, agentReviveRefusal } from "./agent-scope.js";
+import { WatchHub, parseWatchId } from "./watch-routes.js";
+import { DEFAULT_MAX_RUNNING_WATCHES, runningWatches, watchSummary } from "../db/watches.js";
 import {
   FREE_CONTROL_MESSAGES,
   FREE_TERMINAL_MESSAGES,
@@ -1507,6 +1509,19 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     }
   }
 
+  // Watches (src/daemon/watch-routes.ts, docs/watch.md). Each one's end is a
+  // `watch` event in its narrative: announced without the mentions scan, since
+  // its text quotes a command's output, and a line that happens to hold an
+  // `@nid` must wake nobody.
+  const watches = new WatchHub(db, {
+    pushToolUse,
+    announce: (nid, event, source) => announceEvent(nid, event, source, notifyListenWaiters),
+    logDir: join(getBraneDir(), "watches"),
+    enabled: () => getConfig("watch.enabled", db) !== "false",
+    maxRunning: () => numericConfig(getConfig("watch.max_running", db), DEFAULT_MAX_RUNNING_WATCHES, "watch.max_running"),
+  });
+  watches.start();
+
   const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
     // Registered before anything can answer, so every `sendJson` on this
     // response — including the early auth and error exits — can see whether
@@ -1652,6 +1667,60 @@ export async function startServer(config: DaemonConfig): Promise<void> {
       return;
     }
 
+    // The watch's own process (src/daemon/watch-routes.ts). Before the
+    // bearer check, like the hook ingest above: it presents the secret its
+    // watch was armed with, which the token ring never sees, so it opens
+    // these three routes for one watch and nothing else. Loopback only, as an
+    // agent's token is: the process runs on this machine.
+    // Route: POST /api/watches/:id/output — the rolling tail of its output.
+    // Route: POST /api/watches/:id/finish — how it ended; writes the event.
+    // Route: GET /api/watches/:id/hold — answered when someone else ends it.
+    {
+      const m = path.match(/^\/api\/watches\/([^/]+)\/(output|finish|hold)$/);
+      if (m) {
+        const id = parseWatchId(m[1]);
+        const secret = req.headers["x-brane-watch-secret"];
+        const want = m[2] === "hold" ? "GET" : "POST";
+        if (req.method !== want) {
+          sendJson(res, 405, { error: `${m[2]} takes ${want}` });
+          return;
+        }
+        if (id === null || typeof secret !== "string" || secret === "") {
+          sendJson(res, 401, { error: "Missing watch credentials" });
+          return;
+        }
+        if (!isLoopbackRequest(req)) {
+          sendJson(res, 403, { error: AGENT_LOOPBACK_REFUSAL });
+          return;
+        }
+        if (m[2] === "hold") {
+          const withdraw = watches.hold(id, secret, (answer) => sendAnswer(res, answer));
+          if (withdraw) res.once("close", withdraw);
+          return;
+        }
+        parseBody(req)
+          .then((raw) => {
+            let body: unknown;
+            try {
+              body = JSON.parse(raw || "{}");
+            } catch {
+              sendJson(res, 400, { error: "The body is not JSON" });
+              return;
+            }
+            if (typeof body !== "object" || body === null || Array.isArray(body)) {
+              sendJson(res, 400, { error: "The body is not a JSON object" });
+              return;
+            }
+            const b = body as Record<string, unknown>;
+            sendAnswer(res, m[2] === "output" ? watches.output(id, secret, b) : watches.report(id, secret, b));
+          })
+          .catch((err) => {
+            if (!res.headersSent) sendJson(res, 400, { error: String(err) });
+          });
+        return;
+      }
+    }
+
     // Auth check for API routes
     const presented = extractToken(req, url);
     const auth = authenticate(presented, req);
@@ -1684,6 +1753,49 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     if (classifyRoute(req.method ?? "GET", path).kind === "act") {
       const proof = verificationGate.proof(auth.record);
       if (proof) console.log(`[verification] passed the gate: ${req.method} ${path} for device "${auth.record.label}": verified by ${proof.by} (${proof.method}) at ${new Date(proof.at).toISOString()}`);
+    }
+
+    // Route: POST /api/watches — arm a watch (brane watch -- <command…>).
+    if (path === "/api/watches" && req.method === "POST") {
+      parseBody(req)
+        .then((raw) => {
+          let body: unknown;
+          try {
+            body = JSON.parse(raw || "{}");
+          } catch {
+            sendJson(res, 400, { error: "The body is not JSON" });
+            return;
+          }
+          if (typeof body !== "object" || body === null || Array.isArray(body)) {
+            sendJson(res, 400, { error: "The body is not a JSON object" });
+            return;
+          }
+          sendAnswer(res, watches.arm(auth.record, body as Record<string, unknown>));
+        })
+        .catch((err) => {
+          if (!res.headersSent) sendJson(res, 400, { error: String(err) });
+        });
+      return;
+    }
+
+    // Route: GET /api/watches — running and recent watches (brane watch list).
+    if (path === "/api/watches" && req.method === "GET") {
+      sendAnswer(res, watches.list(auth.record));
+      return;
+    }
+
+    // Route: POST /api/watches/:id/stop — brane watch stop <id>.
+    {
+      const m = path.match(/^\/api\/watches\/([^/]+)\/stop$/);
+      if (m && req.method === "POST") {
+        const id = parseWatchId(m[1]);
+        if (id === null) {
+          sendJson(res, 400, { error: "A watch id is a positive integer" });
+          return;
+        }
+        sendAnswer(res, watches.stop(auth.record, id));
+        return;
+      }
     }
 
     // Route: GET /api/status
@@ -6102,6 +6214,16 @@ export function whoamiResult(
     | undefined;
   const recent = allMentions(db, narrativeId, mentionReceiptLimit(db), braneId);
   const owed = pendingMentions(db, narrativeId, mentionReceiptLimit(db), braneId);
+  const running = runningWatches(db, narrativeId).map((w) => {
+    const summary = watchSummary(w);
+    return {
+      id: w.id,
+      ...(w.label ? { label: w.label } : {}),
+      command: summary.command,
+      running_since: new Date(w.armed_at).toISOString(),
+      ...(w.narrative_id !== narrativeId ? { narrative: w.narrative_id } : {}),
+    };
+  });
   return {
     narrative_id: narrativeId,
     brane_id: braneId,
@@ -6115,6 +6237,9 @@ export function whoamiResult(
     // gets the response it always did.
     ...(recent.length > 0 && { mentions: recent }),
     ...(owed.total > 0 && { mentions_pending: owed.total }),
+    // A running watch is a row, not an event, so an agent that compacts and
+    // re-reads its tail would not know it had armed one (docs/watch.md).
+    ...(running.length > 0 && { watches: running }),
   };
 }
 

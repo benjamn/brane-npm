@@ -7,6 +7,34 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.22 - 2026-12-10
+
+`brane watch`, so an agent waiting on CI or a build hears about it
+instead of polling, a video scrubber that stays off the picture, and a
+composer that stays open in Chrome on iOS.
+
+- `brane watch -- <command…>` runs a command and, when it ends, writes
+  one `watch` event into the agent's own narrative, which wakes its
+  `listen`. An agent waiting on a CI run, a deploy or a slow build arms
+  a watch in the background and goes back to listening, instead of
+  `sleep`-polling where it can't hear the operator. `--until <regex>`
+  ends it at a matching line of output, `--timeout` bounds it (an hour
+  by default), `brane watch list` and `brane watch stop <id>` manage
+  it, and `whoami` lists an agent's running watches. The output's tail
+  shows beside the conversation while it runs. Details in
+  `docs/watch.md` ([#712](https://github.com/benjamn/brane/pull/712)).
+- The video player's scrubber is a thin white line below the frame,
+  not a bar over the bottom of the picture, with a glow at the playhead
+  that shows even against a white frame edge. It appears once the
+  video has played. Drag along the frame's bottom edge to seek; a
+  vertical swipe there still scrolls the chat
+  ([#709](https://github.com/benjamn/brane/pull/709),
+  [#710](https://github.com/benjamn/brane/pull/710)).
+- In Chrome on iOS, the composer no longer closes about a second after
+  you tap into it. Chrome's redesign shrinks the page differently when
+  the keyboard opens, and the app took the keyboard to be down
+  ([#711](https://github.com/benjamn/brane/pull/711)).
+
 ## 0.3.21 - 2026-12-07
 
 A lightbox that reaches every image and video in a narrative, a quieter

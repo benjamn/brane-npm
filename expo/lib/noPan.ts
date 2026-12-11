@@ -1,5 +1,5 @@
 import { Platform } from "react-native";
-import { TAP_FOCUS_GRACE_MS, TAP_SLOP_PX, dragAllowed, isTextEntry, layoutHeight, mustBlur, scrollBoxOf, type ScrollBox } from "@shared/no-pan";
+import { TAP_FOCUS_GRACE_MS, TAP_SLOP_PX, dragAllowed, isTextEntry, keyboardUp as isKeyboardUp, layoutHeight, mustBlur, recordHeight, scrollBoxOf, type ScrollBox } from "@shared/no-pan";
 
 /** Keep iOS from moving the page under the app — the rules and the why are
  *  in `@shared/no-pan`; this is the DOM half. Installed once, at module
@@ -27,13 +27,27 @@ export function installNoPan(): void {
     fit();
   }
 
-  // The keyboard takes more than this off the visible area; a collapsing
-  // address bar or a toolbar never does.
   // Keyboard height is what the visible area lost, whether or not the page is
   // panned: a pan moves the visible area (offsetTop) without resizing it, so
   // subtracting offsetTop would read a panned page as keyboard-down, and the
   // invariant below would blur a field mid-typing (claude-3j4583pl:184).
-  const keyboardUp = () => !!vv && window.innerHeight - vv.height > 120;
+  // Lost against the layout viewport, or against the tallest the visible area
+  // has been at this width — see keyboardUp for why both.
+  const baselines = new Map<number, number>();
+  const record = () => { if (vv) recordHeight(baselines, window.innerWidth, vv.height, vv.scale); };
+  if (vv) {
+    vv.addEventListener("resize", record);
+    record();
+  }
+  const keyboardUp = () => {
+    if (!vv) return false;
+    record();
+    return isKeyboardUp({
+      innerHeight: window.innerHeight,
+      vvHeight: vv.height,
+      baseline: baselines.get(Math.round(window.innerWidth)),
+    });
+  };
 
   // The invariant (see mustBlur): no text field is focused while the soft
   // keyboard is down. Checked when the visible area changes and shortly

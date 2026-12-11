@@ -90,6 +90,38 @@ export function layoutHeight(vvHeight: number, scale: number, previous: number |
   return Math.round(vvHeight);
 }
 
+/** What the soft keyboard takes off the visible area, at least; a collapsing
+ *  address bar or a toolbar never takes this much. */
+export const KEYBOARD_MIN_PX = 120;
+
+/** Remember the tallest the visible area has been at each width, so the
+ *  keyboard can be read as what was lost against it. Keyed by width because a
+ *  rotation changes the height for good, and a rotation back should find its
+ *  old baseline. Never while pinch-zoomed: the visible area is then a
+ *  magnified piece of the page, not a measure of the screen. */
+export function recordHeight(baselines: Map<number, number>, width: number, vvHeight: number, scale: number): void {
+  if (Math.abs(scale - 1) > 0.01) return;
+  const w = Math.round(width);
+  const prev = baselines.get(w);
+  if (prev === undefined || vvHeight > prev) baselines.set(w, vvHeight);
+}
+
+/** Whether the soft keyboard is up. Browsers disagree on which viewport the
+ *  keyboard shrinks: iOS Safari and Chrome's long-standing default shrink only
+ *  the visual one, so `innerHeight` minus it is the keyboard; a browser that
+ *  shrinks the layout viewport too (`interactive-widget=resizes-content`, or
+ *  by every sign Chrome on iOS since its December 2026 redesign, which shows
+ *  the page as a card above its own toolbar) moves `innerHeight` with it, and
+ *  that difference reads zero with the keyboard up. Then the invariant
+ *  blurred the composer a second after every tap (claude-mrieszio:3). So either measure counts: the gap below the layout
+ *  viewport, or the loss against the tallest the visible area has been at
+ *  this width. A pan moves the visible area without resizing it, so neither
+ *  reads a panned page as keyboard-down (claude-3j4583pl:184). */
+export function keyboardUp(s: { innerHeight: number; vvHeight: number; baseline: number | undefined }): boolean {
+  if (s.innerHeight - s.vvHeight > KEYBOARD_MIN_PX) return true;
+  return s.baseline !== undefined && s.baseline - s.vvHeight > KEYBOARD_MIN_PX;
+}
+
 /** After our own tap focuses a field, the keyboard takes a moment to rise;
  *  the field is not "focused with the keyboard down" during that window. */
 export const TAP_FOCUS_GRACE_MS = 1000;

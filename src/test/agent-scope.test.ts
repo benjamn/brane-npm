@@ -218,6 +218,10 @@ const CLOSED_TO_AGENTS = new Set([
   "GET /ws/terminal/:",
   // Before authentication, with its own check (agent token, loopback only).
   "POST /api/hooks/tool-use",
+  // Before authentication too, with the watch's own secret (docs/watch.md).
+  "POST /api/watches/:/output",
+  "POST /api/watches/:/finish",
+  "GET /api/watches/:/hold",
   // Before authentication too: the ceremony page's routes, which take an
   // approval only `begin` hands out, and `begin` is closed to agents.
   "POST /api/verify/challenge",

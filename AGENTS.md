@@ -145,6 +145,7 @@ attestation are in [docs/releasing.md](docs/releasing.md).
 | `token` | Daemon bearer tokens (`list [--agents]`: the Devices list, agents' tokens counted unless asked for; `revoke <id> [--cascade]`: sign out one device, and with `--cascade` the devices it added; `rotate`: sign out every web client, keep this shell; revoking a device and rotating wait for Touch ID, see [Presence Check](docs/presence.md#the-gate)) — delegates to `GET /api/tokens`, `POST /api/tokens/:id/revoke` and `POST /api/token/rotate`; from the shell, which holds no token, rotate is one request — see [Token Rotation](docs/token-rotation.md) |
 | `protocol` | Approve the `home` and `fold` protocols agents may follow (`pending`, `approve <path>`, `revoke <path>`); approving waits for Touch ID at this machine — delegates to `GET /api/protocols/pending`, `POST /api/protocols/approve` and `/revoke`; see [Protocols](docs/protocols.md#approval) |
 | `doctor` | Check the install: Node vs `engines`, `tmux`, Tailscale, daemon status, which checkout it runs from and whether this shell can reach it over `daemon.sock`, a leftover `.daemon_token`, then the shipped test suite (`dist/test`) against this install — see [Doctor](docs/doctor.md) |
+| `watch` | Run a command and wake the caller's `listen` when it ends, instead of `sleep`-polling (`--label`, `--until <regex>`, `--timeout`, `--into <nid>` from the shell; `list`, `stop <id>`): one `watch` event in the agent's own narrative, a tool row with the output's tail — delegates to `POST /api/watches`, `GET /api/watches`, `POST /api/watches/:id/stop`; see [Watch](docs/watch.md) |
 
 ## Database
 
@@ -168,8 +169,9 @@ Single SQLite database at `~/.brane/brane.db` (WAL mode). Key tables:
 | `absorb_files` | (brane, provider, session) → (size, mtime) at its last absorb, so an unchanged file is skipped on a stat |
 | `protocol_approvals` | The operator's approvals of `home` / `fold` protocol files, pinned to content (path, sha256, approved text), revoked never deleted — see [Protocols](docs/protocols.md#approval) |
 | `credentials` | The operator's enrolled passkeys and security keys, public keys only, revoked never deleted: any live one satisfies the verification gate — see [Operator Verification](docs/passkeys.md) |
+| `watches` | One row per `brane watch`: where its end lands, who armed it, its deadline, how it ended, and its per-watch secret by hash only, ended never deleted — see [Watch](docs/watch.md) |
 
-Event types: `narration` (agent), `human_signal` (operator), `agent_signal` (cross-agent).
+Event types: `narration` (agent), `human_signal` (operator), `agent_signal` (cross-agent), `watch` (a watch's end, source `watch:<id>`).
 
 ## Agent Adapters
 
@@ -326,6 +328,11 @@ change one of those, read its doc first.
   idle rule, the manifest and boot revive, the Sleep act, wake recipes per
   host kind, the unauthenticated wake door and what bounds it, why the
   switcher's probe never wakes a machine, and what remains.
+- [Watch](docs/watch.md) (`src/commands/watch.ts`,
+  `src/daemon/watch-routes.ts`, `src/db/watches.ts`): `brane watch`, so
+  an agent waiting on CI or a build `listen`s instead of `sleep`-polling;
+  a tool row plus one `watch` event, the per-watch secret, stop over a
+  held request, the daemon's deadline, and what was left for later.
 
 **Data**
 

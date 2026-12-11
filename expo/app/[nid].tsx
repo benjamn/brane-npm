@@ -172,20 +172,21 @@ const VIDEO_MAX_W = 320;
 const VIDEO_MAX_H = 240;
 
 /** A video payload, in brane's own minimal player (`VideoPlayer`): tap to
- *  play or pause, a thin bar to seek, ⛶ for the lightbox. The download link
- *  beside it is for the file a browser can't play — the container says
- *  nothing about the codec inside — and for keeping it. */
+ *  play or pause, a line along the bottom edge to seek, ⛶ for the
+ *  lightbox. The download link beside it is for the file a browser can't
+ *  play — the container says nothing about the codec inside — and for
+ *  keeping it. */
 const PayloadVideo = memo(function PayloadVideo({ uri, filename, onExpand }: { uri: string; filename: string; onExpand?: (start: VideoStart) => void }) {
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const scale = dims ? Math.min(VIDEO_MAX_W / dims.w, VIDEO_MAX_H / dims.h, 1) : 1;
   const width = dims ? Math.round(dims.w * scale) : VIDEO_MAX_W;
   const height = dims ? Math.round(dims.h * scale) : Math.round((VIDEO_MAX_W * 9) / 16);
   return (
-    <View style={{ gap: 2, alignItems: "flex-start" }}>
+    <View style={{ gap: 8, alignItems: "flex-start" }}>
       <VideoPlayer
         uri={uri}
         label={`Attached video ${filename}`}
-        videoStyle={{ width, height, borderRadius: 8 }}
+        videoStyle={{ width, height }}
         onLoadedSize={(w, h) => setDims({ w, h })}
         onExpand={onExpand}
       />

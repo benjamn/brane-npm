@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { TAP_FOCUS_GRACE_MS, dragAllowed, isTextEntry, layoutHeight, mustBlur, scrollBoxOf, type ScrollBox } from "../shared/no-pan.js";
+import { TAP_FOCUS_GRACE_MS, dragAllowed, isTextEntry, keyboardUp, layoutHeight, mustBlur, recordHeight, scrollBoxOf, type ScrollBox } from "../shared/no-pan.js";
 
 const box = (scrollTop: number, clientHeight = 100, scrollHeight = 300, overflowY = "auto", reversed = false): ScrollBox =>
   scrollBoxOf({ overflowY, reversed, scrollTop, clientHeight, scrollHeight });
@@ -66,5 +66,29 @@ describe("no-pan", () => {
     assert.equal(mustBlur({ ...base, msSinceTapFocus: TAP_FOCUS_GRACE_MS + 1 }), true, "our tap, but the keyboard never came");
     assert.equal(mustBlur({ ...base, textEntryFocused: false }), false, "nothing to blur");
     assert.equal(mustBlur({ ...base, touch: false }), false, "a desktop has no soft keyboard to wait for");
+  });
+
+  it("reads the keyboard whichever viewport the browser shrinks (claude-mrieszio:3)", () => {
+    // iOS Safari, Chrome's old default: only the visual viewport shrinks.
+    assert.equal(keyboardUp({ innerHeight: 800, vvHeight: 470, baseline: 800 }), true);
+    assert.equal(keyboardUp({ innerHeight: 800, vvHeight: 470, baseline: undefined }), true);
+    // Both shrink together: innerHeight says nothing, the baseline does.
+    assert.equal(keyboardUp({ innerHeight: 470, vvHeight: 470, baseline: 800 }), true);
+    // Keyboard down; an address bar collapsing is not a keyboard.
+    assert.equal(keyboardUp({ innerHeight: 800, vvHeight: 800, baseline: 800 }), false);
+    assert.equal(keyboardUp({ innerHeight: 744, vvHeight: 744, baseline: 800 }), false);
+    assert.equal(keyboardUp({ innerHeight: 470, vvHeight: 470, baseline: undefined }), false, "no baseline yet: nothing to read");
+  });
+
+  it("keeps the tallest visible height per width, and none while zoomed", () => {
+    const b = new Map<number, number>();
+    recordHeight(b, 390, 800, 1);
+    recordHeight(b, 390, 470, 1);
+    assert.equal(b.get(390), 800, "the keyboard never lowers the baseline");
+    recordHeight(b, 844.4, 350, 1);
+    assert.equal(b.get(844), 350, "a rotation starts its own");
+    assert.equal(b.get(390), 800, "and the old one is there to rotate back to");
+    recordHeight(b, 390, 900, 2);
+    assert.equal(b.get(390), 800, "a pinch-zoom is not a measure of the screen");
   });
 });

@@ -186,7 +186,7 @@ const TOOLS: McpToolDefinition[] = [
     name: "whoami",
     description:
       "Get your narrative ID, brane ID, fold directory, agent type, and role, and the directory brane is installed in " +
-      "(`install_dir`), where its own documentation lives.",
+      "(`install_dir`), where its own documentation lives, and the watches you have running (`brane watch`), if any.",
     inputSchema: {
       type: "object",
       properties: {},
