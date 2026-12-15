@@ -25,6 +25,7 @@ import {
   archiveNarrative,
   sendSignal,
   payloadUrl,
+  isAudioPayload,
   isInlinePayload,
   isVideoPayload,
   fetchAllToolUseWindow,
@@ -40,7 +41,8 @@ import TerminalPane, { type TerminalPaneHandle } from "@/components/TerminalPane
 import ContextMenu from "@/components/ContextMenu";
 import { handOffNarrativeMenu, takeNarrativeMenuHandoff } from "@shared/menu-handoff";
 import NowPlayingDial from "@/components/NowPlayingDial";
-import type { JukeboxTrack } from "@shared/now-playing";
+import AudioCard from "@/components/AudioCard";
+import { isPayloadTrack, type JukeboxTrack } from "@shared/now-playing";
 import { narrativeMenuItems, openNarrativeExport, revivesAsTwin } from "@/components/NarrativeMenu";
 import type { ExportScope } from "@shared/narrative-menu";
 import { isAwaiting, awaitingGlow, AWAITING_STATUS, NOT_AWAITING_STATUS } from "@shared/narrative-status";
@@ -52,7 +54,7 @@ import { glowHueFor, recolorGlowHue } from "@/lib/glow-hues";
 import { NarrativeMetaLine, NarrativeIdentity, SUMMARY_LINE_HEIGHT, SUMMARY_MARGIN_TOP } from "@/components/NarrativeMeta";
 import QrModal from "@/components/QrModal";
 import { MarkdownContent } from "@/components/Markdown";
-import { narrativeHref, fileHref, inAppLinkProps } from "@/lib/routes";
+import { narrativeHref, fileHref, inAppLinkProps, trackHref } from "@/lib/routes";
 import { downloadUrl, downloadNameFor } from "@/lib/download";
 import FilesView, { parseRelLink, type FilesViewHandle } from "@/components/FilesView";
 import SpawnDialog from "@/components/SpawnDialog";
@@ -204,6 +206,33 @@ const PayloadVideo = memo(function PayloadVideo({ uri, filename, onExpand }: { u
   );
 });
 
+/** An audio payload: the Files view's card (`AudioCard`), on the jukebox in
+ *  the slot of the narrative being read, so it keeps playing wherever you go
+ *  and every small dial holding it comes back to this message on a
+ *  long-press (the track carries its `seq`). The download link is for the
+ *  codec a browser can't play, for keeping the file, and is all a native
+ *  build shows. */
+const PayloadAudio = memo(function PayloadAudio({ nid, seq, path, uri }: { nid: string; seq: number; path: string; uri: string }) {
+  const track = useMemo(() => ({ nid, path, url: uri, seq }), [nid, path, uri, seq]);
+  const filename = downloadNameFor(path);
+  return (
+    <View style={{ alignSelf: "stretch" }}>
+      <AudioCard track={track} style={{ padding: "6px 0" }} />
+      <Pressable
+        onPress={() => {
+          if (typeof window === "undefined") return;
+          downloadUrl(uri, filename).catch((err) => console.error("Payload download failed:", err));
+        }}
+        role="button"
+        aria-label={`Download ${filename}`}
+        style={{ alignSelf: "flex-start" }}
+      >
+        <Text style={styles.videoPayloadLink}>⤓ Download</Text>
+      </Pressable>
+    </View>
+  );
+});
+
 const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPath, conn, selection, palette = 0, onImagePress, onForeignPress, onFilePress, fileHref, onTimestampPress }: { item: NarrativeEvent; nid: string; agentType?: string | null; foldPath?: string | null; conn: ConnectionParams | null; /** The chat's selection, which this bubble watches for its own seq and nothing else — so a tap elsewhere never re-renders it. */ selection: MessageSelection; /** The narrative's 🎨 Recolor salt; 0 is the default palette. */ palette?: number; onImagePress?: (uri: string, start?: VideoStart) => void; onForeignPress?: (nid: string, time: number) => void; onFilePress?: (relativePath: string) => void; fileHref?: (relativePath: string) => string | undefined; onTimestampPress?: (seq: number) => void }) {
   // The one subscription that makes a tap local: this bubble re-renders when
   // *its* seq is selected or deselected, and at no other time.
@@ -217,8 +246,11 @@ const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPa
   const videoPayloads = conn && item.payloads
     ? item.payloads.filter(isVideoPayload)
     : [];
+  const audioPayloads = conn && item.payloads
+    ? item.payloads.filter(isAudioPayload)
+    : [];
   const filePayloads = conn && item.payloads
-    ? item.payloads.filter((p) => !isInlinePayload(p) && !isVideoPayload(p))
+    ? item.payloads.filter((p) => !isInlinePayload(p) && !isVideoPayload(p) && !isAudioPayload(p))
     : [];
 
   const bubbleContent = (
@@ -287,6 +319,13 @@ const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPa
           ))}
         </View>
       )}
+      {audioPayloads.length > 0 && conn && (
+        <View style={styles.payloadsContainer}>
+          {audioPayloads.map((path) => (
+            <PayloadAudio key={path} nid={nid} seq={item.seq} path={path} uri={payloadUrl(conn, path)} />
+          ))}
+        </View>
+      )}
       {filePayloads.length > 0 && conn && (
         <View style={styles.payloadsContainer}>
           {filePayloads.map((path) => {
@@ -329,6 +368,10 @@ const MessageBubble = memo(function MessageBubble({ item, nid, agentType, foldPa
         : foreign
           ? [styles.bubbleForeign, { backgroundColor: speakerBgColor(item.source || "unknown", palette) }]
           : styles.bubbleAgent,
+    // A bubble sizes to its text, and an audio card has no width of its own
+    // to give it: one holding a card takes the whole message width, so on a
+    // phone the dial, the title and Stop get the row they need.
+    audioPayloads.length > 0 && styles.bubbleFull,
     selected && styles.bubbleSelected,
   ];
 
@@ -2267,7 +2310,7 @@ export default function ChatView() {
         archived={narrativeArchived}
         selection={selection}
         openSwitcher={openSwitcher}
-        onOpenTrack={(t) => updateFilesParams(t.path)}
+        onOpenTrack={(t) => (isPayloadTrack(t) ? router.push(trackHref(t)) : updateFilesParams(t.path))}
         onDismiss={dismissToList}
         onDownload={downloadConversation}
         onTerminate={() => { revealTerminal(); terminalPaneRef.current?.terminate(); }}
@@ -2619,8 +2662,10 @@ export default function ChatView() {
                       style={{ marginLeft: 12 }}
                       onOpen={(t) => {
                         setShowSwitcher(false);
-                        if (t.nid === nid) updateFilesParams(t.path);
-                        else router.push(fileHref(t.nid, t.path));
+                        // A payload's message is a jump, so a push even in
+                        // this narrative; a fold file here just opens Files.
+                        if (t.nid === nid && !isPayloadTrack(t)) updateFilesParams(t.path);
+                        else router.push(trackHref(t));
                       }}
                     />
                   </Pressable>
@@ -2837,6 +2882,9 @@ const styles = StyleSheet.create({
     borderWidth: SELECTION_BORDER_WIDTH,
     borderColor: "transparent",
     borderStyle: "solid",
+  },
+  bubbleFull: {
+    width: "85%",
   },
   bubbleAgent: {
     backgroundColor: "#1c1c1e",

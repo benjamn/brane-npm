@@ -1,5 +1,6 @@
-/** A list card's now-playing row: the dial, the file (tap: that narrative's
- *  Files tab on it), the clock, and ✕ to eject. Rendered only while the
+/** A list card's now-playing row: the dial, the file (tap: where it came
+ *  from, that narrative's Files tab on it or the message it was attached
+ *  to), the clock, and ✕ to eject. Rendered only while the
  *  narrative holds a track, so a card with nothing on the jukebox is as it
  *  was. Every tap here stops at the row: the card's own click opens the
  *  narrative. */
@@ -8,6 +9,7 @@ import { Platform } from "react-native";
 import { formatClock } from "@shared/audio-dial";
 import { trackTitle } from "@shared/now-playing";
 import { ejectTrack, useJukeboxEntry } from "@/lib/jukebox";
+import { trackHref } from "@/lib/routes";
 import NowPlayingDial from "./NowPlayingDial";
 
 export default function NowPlayingRow({ nid }: { nid: string }) {
@@ -18,10 +20,7 @@ export default function NowPlayingRow({ nid }: { nid: string }) {
 
   const open = (e: React.MouseEvent) => {
     e.stopPropagation();
-    const q = new URLSearchParams();
-    q.set("tab", "files");
-    q.set("path", track.path);
-    router.push(`/${nid}?${q.toString()}`);
+    router.push(trackHref(track));
   };
 
   return (

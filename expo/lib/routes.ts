@@ -10,6 +10,7 @@
 
 import { Platform } from "react-native";
 import { withDaemonFragment } from "@shared/view-url";
+import { isPayloadTrack, type JukeboxTrack } from "@shared/now-playing";
 import { getActiveDaemonBraneId } from "./registry";
 
 const isWeb = Platform.OS === "web";
@@ -55,6 +56,12 @@ export function inAppLinkProps(
 /** A narrative, optionally scrolled to one event. */
 export function narrativeHref(nid: string, seq?: number): string {
   return seq ? `/${nid}?scrollToSeq=${seq}` : `/${nid}`;
+}
+
+/** Where a jukebox track came from: the message for a payload, the Files
+ *  tab for a fold file. A long-press on any dial holding it goes here. */
+export function trackHref(track: JukeboxTrack): string {
+  return isPayloadTrack(track) ? narrativeHref(track.nid, track.seq) : fileHref(track.nid, track.path);
 }
 
 /** A file open in a narrative's Files tab, optionally at a line or range. */

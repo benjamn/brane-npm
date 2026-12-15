@@ -564,6 +564,7 @@ export function applyMigrations(db: Database.Database): void {
       label        TEXT,
       command      TEXT NOT NULL,
       until_re     TEXT,
+      fail_re      TEXT,
       timeout_ms   INTEGER NOT NULL,
       secret_hash  TEXT NOT NULL UNIQUE,
       log_path     TEXT,
@@ -575,9 +576,20 @@ export function applyMigrations(db: Database.Database): void {
       signal       TEXT,
       ended_by     TEXT,
       last_line    TEXT,
-      event_seq    INTEGER
+      event_seq    INTEGER,
+      excerpt      TEXT
     )
   `);
+  // `excerpt` (JSON, src/db/watches.ts WatchExcerpt): the numbered lines a
+  // failed watch's event quotes. Added after the table first shipped.
+  if (!(db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === "excerpt")) {
+    db.exec("ALTER TABLE watches ADD COLUMN excerpt TEXT");
+  }
+  // `fail_re`: `--fail`, a regex whose first matching line ends the watch
+  // as failed. Added after the table first shipped.
+  if (!(db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === "fail_re")) {
+    db.exec("ALTER TABLE watches ADD COLUMN fail_re TEXT");
+  }
   db.exec("CREATE INDEX IF NOT EXISTS watches_running ON watches (ended_at, narrative_id)");
 }
 

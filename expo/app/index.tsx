@@ -52,7 +52,7 @@ import MembraneEmpty from "@/components/MembraneEmpty";
 import QrModal from "@/components/QrModal";
 import NowPlayingDial from "@/components/NowPlayingDial";
 import type { JukeboxTrack } from "@shared/now-playing";
-import { fileHref } from "@/lib/routes";
+import { trackHref } from "@/lib/routes";
 import DevicesLayer from "@/components/DevicesLayer";
 import PinwheelGlow from "@/components/PinwheelGlow";
 import { buildIsolateUrl, isIsolated, terminalOnlyHref } from "@shared/view-url";
@@ -2402,7 +2402,7 @@ export default function NarrativeList() {
                   onMeld={() => setMeldTarget(item)}
                   onTwin={() => setTwinTarget(item)}
                   onUtility={() => setUtilityTarget(item)}
-                  onOpenTrack={(t) => router.push(fileHref(t.nid, t.path))}
+                  onOpenTrack={(t) => router.push(trackHref(t))}
                   onRevive={() => handleRevive(item)}
                   onEnd={() => handleEnd(item.id)}
                   menuVisible={openMenuNid === item.id}

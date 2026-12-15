@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { isInlinePayload, isVideoPayload, isVideoPayloadUrl, servesPayloadInline, attachmentDisposition } from "../shared/payload-inline.js";
+import { isAudioPayload, isInlinePayload, isVideoPayload, isVideoPayloadUrl, servesPayloadInline, attachmentDisposition } from "../shared/payload-inline.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -65,9 +65,30 @@ describe("isVideoPayload", () => {
     }
   });
 
-  test("the daemon serves images and videos inline, and nothing else", () => {
-    for (const p of ["a.png", "a.svg", "a.mp4", "a.webm"]) assert.equal(servesPayloadInline(p), true, p);
-    for (const p of ["a.pdf", "a.html", "a.h264", "a"]) assert.equal(servesPayloadInline(p), false, p);
+  test("the daemon serves images, videos and audio inline, and nothing else", () => {
+    for (const p of ["a.png", "a.svg", "a.mp4", "a.webm", "a.mp3", "a.wav"]) assert.equal(servesPayloadInline(p), true, p);
+    for (const p of ["a.pdf", "a.html", "a.h264", "a.mid", "a"]) assert.equal(servesPayloadInline(p), false, p);
+  });
+});
+
+describe("isAudioPayload", () => {
+  test("audio plays on the jukebox", () => {
+    for (const p of ["a.mp3", "a.MP3", "a.m4a", "a.aac", "a.flac", "a.ogg", "a.oga", "a.opus", "a.wav", "a.aif", "a.aiff", "chatgpt-b4ec889e/1760721589681_2_0.wav"]) {
+      assert.equal(isAudioPayload(p), true, p);
+    }
+  });
+
+  test("audio is neither an inline payload nor a video", () => {
+    for (const p of ["a.mp3", "a.wav", "a.m4a"]) {
+      assert.equal(isInlinePayload(p), false, p);
+      assert.equal(isVideoPayload(p), false, p);
+    }
+  });
+
+  test("other sound formats and look-alikes are still files", () => {
+    for (const p of ["a.mid", "a.wma", "a.mp3.html", "songs.mp3/README", "a.m4v"]) {
+      assert.equal(isAudioPayload(p), false, p);
+    }
   });
 });
 

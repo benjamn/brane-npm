@@ -16,7 +16,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
+import { createWriteStream, mkdirSync, readFileSync, type WriteStream } from "node:fs";
 import { dirname } from "node:path";
 import { constants as osConstants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
@@ -29,12 +29,13 @@ import {
   type DaemonEndpoint,
 } from "../daemon/client.js";
 import { parseDuration } from "./memory.js";
-import { WATCH_DEADLINE_GRACE_MS } from "../db/watches.js";
+import { EXCERPT_LINES, looksLikeError, WATCH_DEADLINE_GRACE_MS, type ExcerptLine, type WatchExcerpt } from "../db/watches.js";
 
 export const WATCH_USAGE = `Usage:
-  brane watch [--label <text>] [--until <regex>] [--timeout <duration>] [--into <nid>] -- <command…>
+  brane watch [--label <text>] [--until <regex>] [--fail <regex>] [--timeout <duration>] [--into <nid>] -- <command…>
   brane watch list
   brane watch stop <id>
+  brane watch log <id> [--grep <regex>]… [-i] [-C|-A|-B <n>] [--head <n> | --tail <n> | --all] [--raw]
 
 Runs <command> and, when it ends, writes one line into your narrative,
 which wakes your listen. Start it as a background job and go back to
@@ -47,19 +48,205 @@ kubectl wait, tail -f with --until), or put the loop inside it:
 
   --label <text>        names the watch in its line and in the app
   --until <regex>       end at the first output line that matches, and stop the command
+  --fail <regex>        the same, but the watch ends failed (exit 1, a red row, the
+                        failure quote); a line matching both is a failure.
+                        Both are JavaScript regexes, which have no (?i):
+                        write [Ff]ail for either case
   --timeout <duration>  stop it after this long (default 1h; e.g. 30m, 2h, 90s)
   --into <nid>          the narrative it wakes; required from the shell, and an
                         agent's watch always lands in its own narrative
 
 Its output is mirrored here, kept whole in ~/.brane/watches/<id>.log, and
-its tail is shown beside your conversation in the app.`;
+its tail is shown beside your conversation in the app.
+
+brane watch log <id> reads that log, running or ended, the way the app
+shows it (colours dropped, a progress bar at its final state), one
+numbered line each: the numbers its end's line quotes. The last 100 lines
+unless told otherwise; --grep (repeatable) keeps matching lines, grep's
+way (12: a match, 13- context, -- between runs; -i, -C/-A/-B as grep has
+them), and --head / --tail then count matches. --raw is the bytes as
+written.
+
+list, stop and log are subcommands: to watch a program of one of those
+names, put it after --  (brane watch -- log stream …).`;
 
 export type WatchArgv =
-  | { mode: "arm"; label?: string; until?: string; timeoutMs?: number; into?: string; command: string[] }
+  | { mode: "arm"; label?: string; until?: string; fail?: string; timeoutMs?: number; into?: string; command: string[] }
   | { mode: "list" }
   | { mode: "stop"; id: number }
+  | ({ mode: "log"; id: number } & WatchLogOptions)
   | { mode: "help" }
   | { error: string };
+
+/** What `brane watch log` shows of a log. `head` / `tail` count lines, or
+ *  with `grep`, matching lines (each with its context); neither, and not
+ *  `all`, means the last `DEFAULT_LOG_LINES`. `context` is grep's `-C`;
+ *  `before` / `after` (`-B` / `-A`) override it on their side. */
+export interface WatchLogOptions {
+  grep?: string[];
+  ignoreCase?: boolean;
+  context?: number;
+  before?: number;
+  after?: number;
+  head?: number;
+  tail?: number;
+  all?: boolean;
+  raw?: boolean;
+}
+
+/** What `brane watch log` shows when not told how much. */
+export const DEFAULT_LOG_LINES = 100;
+
+const LOG_USAGE =
+  "Usage: brane watch log <id> [--grep <regex>]… [-i] [-C|-A|-B <n>] [--head <n> | --tail <n> | --all] [--raw]";
+
+/** Parse what follows `brane watch log`. Grep's spellings, attached
+ *  (`-C2`) or not, since those are what an agent reaches for. */
+function parseLogArgv(argv: readonly string[]): WatchArgv {
+  let id: number | null = null;
+  const out: WatchLogOptions = {};
+  const count = (name: string, value: string | undefined): number | string => {
+    if (value === undefined) return `${name} needs a value`;
+    if (!/^\d+$/.test(value)) return `${name} takes a whole number, not ${JSON.stringify(value)}`;
+    return Number(value);
+  };
+  for (let i = 0; i < argv.length; i++) {
+    let arg = argv[i];
+    let attached: string | undefined;
+    // -C2, -A3, -B1, -efoo: a short option with its value attached.
+    const short = arg.match(/^-([ABCe])(.+)$/);
+    if (short) {
+      arg = `-${short[1]}`;
+      attached = short[2];
+    }
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const name = eq === -1 ? arg : arg.slice(0, eq);
+    const value = () => (attached !== undefined ? attached : eq !== -1 ? arg.slice(eq + 1) : argv[++i]);
+    switch (name) {
+      case "--grep":
+      case "-e": {
+        const re = value();
+        if (re === undefined || re === "") return { error: `${name} needs a regex` };
+        try {
+          new RegExp(re);
+        } catch (err) {
+          return { error: `${name} is not a valid regex: ${err instanceof Error ? err.message : String(err)}` };
+        }
+        (out.grep ??= []).push(re);
+        break;
+      }
+      case "-E":
+      case "--extended-regexp":
+        // grep's habit for alternation; a JS regex already is one.
+        break;
+      case "-i":
+      case "--ignore-case":
+        out.ignoreCase = true;
+        break;
+      case "--context":
+      case "-C":
+      case "--before-context":
+      case "-B":
+      case "--after-context":
+      case "-A":
+      case "--head":
+      case "--tail": {
+        const n = count(name, value());
+        if (typeof n === "string") return { error: n };
+        if (name === "--head") out.head = n;
+        else if (name === "--tail") out.tail = n;
+        else if (name === "-B" || name === "--before-context") out.before = n;
+        else if (name === "-A" || name === "--after-context") out.after = n;
+        else out.context = n;
+        break;
+      }
+      case "--all":
+        out.all = true;
+        break;
+      case "--raw":
+        out.raw = true;
+        break;
+      case "--help":
+      case "-h":
+        return { mode: "help" };
+      case "-n":
+        // grep's -n numbers lines, which this always does; head's and
+        // tail's -n is a count. Either way, not what it looks like here.
+        return { error: "Lines are always numbered; for how many, use --head <n> or --tail <n>" };
+      default:
+        if (id === null && /^[1-9]\d*$/.test(arg)) id = Number(arg);
+        else if (arg.startsWith("-")) return { error: `Unknown option ${name}\n${LOG_USAGE}` };
+        else return { error: LOG_USAGE };
+    }
+  }
+  if (id === null) return { error: LOG_USAGE };
+  if ([out.head !== undefined, out.tail !== undefined, out.all === true].filter(Boolean).length > 1) {
+    return { error: "Give one of --head, --tail and --all" };
+  }
+  const contextual = out.context !== undefined || out.before !== undefined || out.after !== undefined || out.ignoreCase;
+  if (out.raw && (out.grep || contextual)) {
+    return { error: "--raw is the log's bytes as written; --grep, -i and -C/-A/-B read it as lines" };
+  }
+  if (!out.grep && contextual) return { error: "-i and -C/-A/-B qualify --grep; give a --grep <regex> too" };
+  return { mode: "log", id, ...out };
+}
+
+/** A log as `brane watch log` shows it: each line cleaned as the row's tail
+ *  is (`displayLine`) and numbered from 1, the numbers the end event
+ *  quotes. With `grep`, only matching lines and their context, in grep's
+ *  own form (`12:` a match, `13-` context, `--` between runs); every line
+ *  that matches is marked `:`, counted by `head` / `tail` or not. `note`
+ *  says what was left out, for stderr; null when nothing was. */
+export function renderWatchLog(text: string, opts: WatchLogOptions = {}): { lines: string[]; note: string | null } {
+  const raw = text.split("\n");
+  if (raw.at(-1) === "") raw.pop();
+  const total = raw.length;
+  const limit = (n: number): { from: number; to: number } => {
+    if (opts.all) return { from: 0, to: n };
+    if (opts.head !== undefined) return { from: 0, to: Math.min(n, opts.head) };
+    const t = opts.tail ?? DEFAULT_LOG_LINES;
+    return { from: Math.max(0, n - t), to: n };
+  };
+  const more = "--head, --tail, --all or --grep for the rest";
+  const span = (from: number, to: number) =>
+    from === 0 && to === total ? null : to === from ? `no lines shown of ${total}; ${more}` : `lines ${from + 1}–${to} of ${total}; ${more}`;
+
+  if (opts.raw) {
+    const { from, to } = limit(total);
+    return { lines: raw.slice(from, to), note: span(from, to) };
+  }
+
+  const lines = raw.map(displayLine);
+  if (!opts.grep?.length) {
+    const { from, to } = limit(total);
+    return { lines: lines.slice(from, to).map((l, i) => `${from + i + 1}:${l}`), note: span(from, to) };
+  }
+
+  const res = opts.grep.map((g) => new RegExp(g, opts.ignoreCase ? "i" : ""));
+  const matches = lines.map((l) => res.some((re) => re.test(l)));
+  const hits: number[] = [];
+  matches.forEach((m, i) => m && hits.push(i));
+  const { from, to } = limit(hits.length);
+  const shown = hits.slice(from, to);
+  const before = opts.before ?? opts.context ?? 0;
+  const after = opts.after ?? opts.context ?? 0;
+  const keep = new Set<number>();
+  for (const h of shown) for (let i = Math.max(0, h - before); i <= Math.min(total - 1, h + after); i++) keep.add(i);
+  const out: string[] = [];
+  let prev = -1;
+  for (const i of [...keep].sort((a, b) => a - b)) {
+    if ((before > 0 || after > 0) && prev >= 0 && i !== prev + 1) out.push("--");
+    out.push(`${i + 1}${matches[i] ? ":" : "-"}${lines[i]}`);
+    prev = i;
+  }
+  const note =
+    hits.length === 0
+      ? `no line of ${total} matches`
+      : from === 0 && to === hits.length
+        ? null
+        : `${shown.length} of ${hits.length} matching lines${shown.length ? (opts.head !== undefined ? " (the first)" : " (the last)") : ""}; --head, --tail or --all for the rest`;
+  return { lines: out, note };
+}
 
 /** A `--timeout` value: a duration with a unit (`30m`, `2h`), or bare
  *  seconds. */
@@ -78,7 +265,8 @@ export function parseWatchArgv(argv: readonly string[]): WatchArgv {
     if (argv.length !== 2 || !/^[1-9]\d*$/.test(argv[1])) return { error: "Usage: brane watch stop <id>" };
     return { mode: "stop", id: Number(argv[1]) };
   }
-  const out: { label?: string; until?: string; timeoutMs?: number; into?: string } = {};
+  if (argv[0] === "log") return parseLogArgv(argv.slice(1));
+  const out: { label?: string; until?: string; fail?: string; timeoutMs?: number; into?: string } = {};
   let i = 0;
   for (; i < argv.length; i++) {
     const arg = argv[i];
@@ -90,7 +278,7 @@ export function parseWatchArgv(argv: readonly string[]): WatchArgv {
     if (!arg.startsWith("-")) break;
     const eq = arg.indexOf("=");
     const name = eq === -1 ? arg : arg.slice(0, eq);
-    if (!["--label", "--until", "--timeout", "--into"].includes(name)) return { error: `Unknown option ${name}` };
+    if (!["--label", "--until", "--fail", "--timeout", "--into"].includes(name)) return { error: `Unknown option ${name}` };
     let value: string;
     if (eq !== -1) value = arg.slice(eq + 1);
     else {
@@ -102,12 +290,16 @@ export function parseWatchArgv(argv: readonly string[]): WatchArgv {
         out.label = value;
         break;
       case "--until":
+      case "--fail":
+        // An empty one would be dropped on the way to the daemon, and a
+        // watch meant to fail on a line would arm with no check at all.
+        if (value === "") return { error: `${name} needs a non-empty regex` };
         try {
           new RegExp(value);
         } catch (err) {
-          return { error: `--until is not a valid regex: ${err instanceof Error ? err.message : String(err)}` };
+          return { error: `${name} is not a valid regex: ${err instanceof Error ? err.message : String(err)}` };
         }
-        out.until = value;
+        out[name === "--until" ? "until" : "fail"] = value;
         break;
       case "--timeout":
         try {
@@ -139,16 +331,36 @@ const KILL_GRACE_MS = 5_000;
  *  restart): a reconnect, not a poll. */
 const HOLD_REDIAL_MS = 2_000;
 
-/** A bounded tail of output lines, the last non-empty one, and `--until`. */
+/** A bounded tail of output lines, the last non-empty one, `--until` and
+ *  `--fail`, and the excerpt a failed watch's event quotes. */
 export class OutputTail {
   private lines: string[] = [];
   private partial = "";
   last: string | null = null;
+  /** Newlines seen: the log's line count so far. A line's number is the
+   *  one `brane watch log` gives it, so it counts newlines only: a long
+   *  line cut early for the tail keeps the number of the line it is part
+   *  of. */
+  private newlines = 0;
+  /** The last few non-empty lines, a run of the same line as one. */
+  private recent: ExcerptLine[] = [];
+  private firstError: ExcerptLine | null = null;
+  /** Where the log stopped, at its size cap: the lines it holds whole. */
+  private logCutAt: number | null = null;
 
-  constructor(private until: RegExp | null = null) {}
+  /** Which of `--until` and `--fail` the first matching line matched, and
+   *  that line: what the end quotes as its line, though output that came
+   *  after it in the same moment moves `last` on. */
+  matchedBy: "until" | "fail" | null = null;
+  matchedLine: string | null = null;
 
-  /** Feed a chunk; returns the first line that matched `--until`, if one
-   *  completed in this chunk. */
+  constructor(
+    private until: RegExp | null = null,
+    private fail: RegExp | null = null,
+  ) {}
+
+  /** Feed a chunk; returns the first line that matched `--until` or
+   *  `--fail`, if one completed in this chunk (`matchedBy` says which). */
   push(chunk: string): string | null {
     const text = this.partial + chunk;
     const parts = text.split(/\r?\n/);
@@ -158,6 +370,7 @@ export class OutputTail {
     // something had matched.
     for (const line of parts) {
       const m = this.add(line);
+      this.newlines++;
       matched ??= m;
     }
     // A long line with no newline yet is still output worth showing.
@@ -181,8 +394,49 @@ export class OutputTail {
     const line = displayLine(raw);
     this.lines.push(line);
     if (this.lines.length > TAIL_LINES) this.lines.shift();
-    if (line.trim() !== "") this.last = line;
-    return this.until && this.until.test(line) ? line : null;
+    if (line.trim() !== "") {
+      this.last = line;
+      this.note(line);
+    }
+    // `--fail` first: a line that matches both is a failure, because a
+    // false pass costs more than a false failure.
+    const verdict = this.fail?.test(line) ? "fail" : this.until?.test(line) ? "until" : null;
+    if (verdict === null) return null;
+    if (this.matchedBy === null) {
+      this.matchedBy = verdict;
+      this.matchedLine = line;
+      // The line the agent named as its failure is the first error, not
+      // whatever the heuristic guessed earlier.
+      if (verdict === "fail" && line.trim() !== "") this.firstError = { n: this.newlines + 1, text: line };
+    }
+    return line;
+  }
+
+  private note(text: string): void {
+    const n = this.newlines + 1;
+    const prev = this.recent.at(-1);
+    if (prev && prev.text === text) prev.repeat = (prev.repeat ?? 1) + 1;
+    else {
+      this.recent.push({ n, text });
+      if (this.recent.length > EXCERPT_LINES) this.recent.shift();
+    }
+    if (!this.firstError && looksLikeError(text)) this.firstError = { n, text };
+  }
+
+  /** The log has stopped at its size cap: a line numbered past what it
+   *  holds whole is one `brane watch log` cannot show. */
+  logStopped(): void {
+    this.logCutAt ??= this.newlines;
+  }
+
+  /** What the end event may quote; null when there was no output. */
+  excerpt(): WatchExcerpt | null {
+    if (this.recent.length === 0) return null;
+    return {
+      lines: this.recent.map((l) => ({ ...l })),
+      ...(this.firstError ? { first_error: { ...this.firstError } } : {}),
+      ...(this.logCutAt !== null ? { log_stopped_at: this.logCutAt } : {}),
+    };
   }
 
   text(): string {
@@ -297,7 +551,7 @@ function signalNumber(signal: NodeJS.Signals): number {
   return (osConstants.signals as Record<string, number>)[signal] ?? 1;
 }
 
-type Finishing = { end: "until" | "timeout" | "interrupted" | "stopped"; signal?: string; by?: string | null } | null;
+type Finishing = { end: "until" | "fail" | "timeout" | "interrupted" | "stopped"; signal?: string; by?: string | null } | null;
 
 /** Run the watch: arm it, run the command, report its end. Resolves to the
  *  exit code `brane watch` should leave with. */
@@ -310,6 +564,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
       command: argv.command,
       ...(argv.label ? { label: argv.label } : {}),
       ...(argv.until ? { until: argv.until } : {}),
+      ...(argv.fail ? { fail: argv.fail } : {}),
       ...(argv.timeoutMs ? { timeout_ms: argv.timeoutMs } : {}),
       ...(argv.into ? { into: argv.into } : {}),
     },
@@ -334,7 +589,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     }
   }
 
-  const tail = new OutputTail(argv.until ? new RegExp(argv.until) : null);
+  const tail = new OutputTail(argv.until ? new RegExp(argv.until) : null, argv.fail ? new RegExp(argv.fail) : null);
   let finishing: Finishing = null;
   let endedByDaemon: EndedAnswer | null = null;
   let done = false;
@@ -389,6 +644,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     if (!log) return;
     if (logged + chunk.length > MAX_WATCH_LOG_BYTES) {
       log.write(`\n[brane watch: the log stops here, at ${MAX_WATCH_LOG_BYTES} bytes; the command ran on]\n`);
+      tail.logStopped();
       log.end();
       log = null;
       return;
@@ -405,8 +661,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     const matched = tail.push(decoder.write(chunk));
     markDirty();
     if (matched !== null && !finishing) {
-      finishing = { end: "until" };
-      tail.last = matched;
+      finishing = { end: tail.matchedBy ?? "until" };
       stopCommand();
     }
   };
@@ -471,8 +726,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.off(s, onSignal);
   const flushed = tail.flush();
   if (flushed !== null && !finishing) {
-    finishing = { end: "until" };
-    tail.last = flushed;
+    finishing = { end: tail.matchedBy ?? "until" };
   }
   await new Promise<void>((r) => (log ? log.end(r) : r()));
 
@@ -485,7 +739,10 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     report = { end: "error", last_line: outcome.error };
   } else if (f?.end === "until") {
     exitCode = 0;
-    report = { end: "until", last_line: tail.last };
+    report = { end: "until", last_line: tail.matchedLine ?? tail.last };
+  } else if (f?.end === "fail") {
+    exitCode = 1;
+    report = { end: "fail", last_line: tail.matchedLine ?? tail.last };
   } else if (f?.end === "timeout") {
     exitCode = 124;
     report = { end: "timeout", last_line: tail.last };
@@ -510,7 +767,13 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     for (let attempt = 0; ; attempt++) {
       let failure: string;
       try {
-        const { status, data } = await watchCall(endpoint, armed, "finish", { ...report, ended_at: endedAt, tail: tail.text() });
+        const excerpt = tail.excerpt();
+        const { status, data } = await watchCall(endpoint, armed, "finish", {
+          ...report,
+          ended_at: endedAt,
+          tail: tail.text(),
+          ...(excerpt ? { excerpt } : {}),
+        });
         if (status === 200) {
           process.stderr.write(`brane watch: ${name} ended (${report.end}${report.exit_code !== undefined && report.exit_code !== null ? ` ${report.exit_code}` : ""}); its line is in ${armed.narrative}\n`);
           break;
@@ -599,6 +862,26 @@ export const watchCommand = defineCommand({
             body: {},
           });
           console.log(`Stopped watch ${parsed.id}${result.watch.event ? `; its line is ${result.watch.event}` : ""}`);
+          return;
+        }
+        case "log": {
+          const endpoint = await resolveDaemonEndpoint();
+          warnIfVersionMismatch(endpoint);
+          const { watch } = await daemonRequest<{ watch: Record<string, unknown> }>(endpoint, `/api/watches/${parsed.id}`);
+          const path = typeof watch.log === "string" ? watch.log : null;
+          let text: string;
+          try {
+            if (!path) throw new Error("it has no log");
+            text = readFileSync(path, "utf-8");
+          } catch (err) {
+            const why = (err as NodeJS.ErrnoException).code === "ENOENT" ? "nothing was written to it" : err instanceof Error ? err.message : String(err);
+            console.error(`brane watch: no log for watch ${parsed.id}${path ? ` at ${path}` : ""}: ${why}`);
+            process.exit(1);
+          }
+          const { lines, note } = renderWatchLog(text, parsed);
+          if (lines.length > 0) process.stdout.write(lines.join("\n") + "\n");
+          const running = watch.ended_at === undefined ? "watch still running; " : "";
+          if (note || running) console.error(`brane watch: ${running}${note ?? `all of ${path}`}`);
           return;
         }
         case "arm":

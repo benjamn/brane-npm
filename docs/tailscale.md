@@ -65,7 +65,10 @@ has been seen, which also catches a restart that came back with new IPs.
 `addressesToBind` returns the probed addresses not yet bound, in
 Tailscale's order, never one already held (rebinding our own listener
 would throw `EADDRINUSE`). Each new address gets the HTTPS listener and,
-when TLS is on, its HTTP fallback. `GET /api/status` reports
+when TLS is on, its HTTP fallback. Startup's own tailnet addresses go
+through the same path, right after the loopback listeners, so a tailnet
+address that won't bind is a warning and a later retry, never a daemon that
+fails to start (claude-8eup3v59:3). `GET /api/status` reports
 `listening_on`; an empty list means "this machine only". The policy is
 pure so `src/test/tailscale-rebind.test.ts` can pin it without a clock.
 
@@ -109,6 +112,16 @@ A standard account keeps the tunnel, but every CLI command, `status` and
 `cert` included, is refused with "the Tailscale CLI is only available to
 users in the "admin" group" (claude-h58gbf68:17, :20). Its daemon sees no
 Tailscale, so it listens on loopback only and has no certificate.
+
+1.106.5 gave some of that back. Beside the admin-only token there is now
+`sameuserproof-ro-<port>`, `0644`, a read-only token any account can read,
+so a standard account's `tailscale status` answers again and its daemon
+sees the tailnet addresses (whether `cert` works with it is untried). A daemon
+that sees them binds them, and behind serve that is serve's port: on
+2026-12-14 a standard account's daemon died at startup with `EADDRINUSE`
+on `100.64.167.92:P`, held by the Tailscale extension (claude-8eup3v59:3,
+:10). Which is why `public_url` now also decides what the daemon listens
+on (below).
 
 That loopback-only daemon is exactly what `tailscale serve` wants in front
 of it. Tailscale holds the cert and key, terminates TLS, and forwards to
@@ -158,6 +171,30 @@ and cannot renew it. Move it aside (`mv ~/.brane/certs
 ~/.brane/certs.pre-tailscale-1.106`) and restart; `brane config public_url`
 warns when the daemon still has one (`ownCertWarning`).
 
+For the same reason a daemon with `public_url` and no usable certificate
+never provisions one: the proxy holds it. Since 1.106.5 the daemon knows
+the MagicDNS name again, and without this rule it would run `tailscale cert`
+on start: refused, a failed renewal on every status; allowed, a certificate
+that breaks serve on the next start. A daemon that already has a usable
+certificate keeps it and keeps renewing it, as before, and its log says at
+start what `ownCertWarning` says (claude-rx2ej3ib:5, finding 2).
+
+**Serve's port is serve's.** `serve --https=P` listens on this machine's
+tailnet addresses at P, the daemon's own port. So when `public_url` is on
+the daemon's port (`proxyHoldsTailnetPort`) and the daemon has no
+certificate of its own, the daemon binds loopback only and leaves the
+tailnet to serve, at startup and in the re-probe loop, and says so in its
+log. A daemon with its own certificate is not behind serve's `http://`
+target (that would 502), so its `public_url` proves no proxy and it binds
+as usual. Binding it anyway is `EADDRINUSE` when serve is up
+first, and locks serve out when the daemon is (at boot, say). A
+`public_url` on any other port, serve on 443 for instance, leaves the
+daemon's port to the daemon. And apart from this rule, no tailnet address
+can stop the daemon starting: loopback is the only bind startup requires;
+a tailnet address that won't bind is logged once, naming `public_url` when
+something else holds it, and retried by later probes, the first 5 s later
+(`tailnetBinder`, `firstProbeDelay`).
+
 **Forwarded means remote.** Behind serve every device on the tailnet
 connects from `127.0.0.1`, and the daemon trusts loopback callers further
 than others: agent tokens work only from this machine, and fold
@@ -178,9 +215,11 @@ What this setup does not cover:
   (claude-h58gbf68:86); the fix is the app checking the daemon's identity
   before it sends a token. `unix:` serve targets would avoid the port, but
   the Standalone extension answers 502 for them.
-- **What the daemon knows about Tailscale.** `brane doctor` still says
-  Tailscale is not detected, and `GET /api/tailnet` has no peers, because
-  both read the CLI. Neither stops the setup above from working.
+- **What the daemon knows about Tailscale.** Before 1.106.5, `brane
+  doctor` says Tailscale is not detected, and `GET /api/tailnet` has no
+  peers, because both read the CLI. Neither stops the setup above from
+  working. From 1.106.5 the read-only token should answer both (not yet
+  checked from a standard account).
 
 ## The HTTP fallback
 
@@ -248,8 +287,8 @@ all: no tailnet, no route.
 
 | Test | Pins |
 |---|---|
-| `src/test/tailscale-rebind.test.ts` | the backoff schedule and that bound addresses are never rebound |
+| `src/test/tailscale-rebind.test.ts` | the backoff schedule, that bound addresses are never rebound, and that a tailnet address that won't bind never stops startup, is warned about once per reason, and names `public_url` when something else holds it |
 | `src/test/cert-manager.test.ts` | the renewal window, the backoff, and the hot reload on a replaced file |
 | `src/test/meld.test.ts` | the host preference, the `useTls` gate, `--local` and `--app` |
 | `src/test/remote-meld.test.ts` | the loopback-fallback "wait" on a remote machine with no tailnet name |
-| `src/test/public-url.test.ts` | `public_url` validation and its refusal in an agent's session, the passkey relying party it implies, meld advertising it, and forwarded requests (plain, `Forwarded`, WebSocket upgrade, the daemon's socket) never counting as loopback |
+| `src/test/public-url.test.ts` | `public_url` validation and its refusal in an agent's session, the passkey relying party it implies, that one on the daemon's own port leaves the tailnet to the proxy, meld advertising it, and forwarded requests (plain, `Forwarded`, WebSocket upgrade, the daemon's socket) never counting as loopback |

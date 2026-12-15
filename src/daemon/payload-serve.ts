@@ -3,7 +3,7 @@
  * response. Kept out of `server.ts` so the suite can drive it on a file of
  * its own, without a daemon.
  *
- * Every payload is streamed with `Range` support. A video needs it: Safari
+ * Every payload is streamed with `Range` support. Video and audio need it: Safari
  * will not play media at all until a `bytes=0-1` probe comes back as a 206,
  * and seeking anywhere is a range request. Images don't, but one code path
  * for every payload is simpler than two, and costs an image nothing.
@@ -49,9 +49,10 @@ export async function payloadResponse(
     // that puts the token in the address bar, and in the base URL a
     // "Save Page As" rewrites the page's relative links against.
     // Payloads the app does not render are therefore attachments, and the
-    // ones it does — images, `.svg` among them, and videos — are
+    // ones it does — images, `.svg` among them, videos and audio — are
     // sandboxed, which costs nothing (a document CSP does not apply to an
-    // `<img>` or `<video>` load) and makes a directly-navigated SVG inert.
+    // `<img>`, `<video>` or `<audio>` load) and makes a directly-navigated
+    // SVG inert.
     "Content-Security-Policy": "sandbox",
     "Accept-Ranges": "bytes",
   };

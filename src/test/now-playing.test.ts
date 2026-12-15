@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { Jukebox, sameTrack, trackFolder, trackTitle } from "../shared/now-playing.js";
+import { isPayloadTrack, Jukebox, sameTrack, trackFolder, trackTitle } from "../shared/now-playing.js";
 
 const a1 = { nid: "claude-aaaaaaaa", path: "music/one.mp3", url: "https://d/one?token=t1" };
 const a2 = { nid: "claude-aaaaaaaa", path: "music/two.mp3", url: "https://d/two?token=t1" };
@@ -125,6 +125,20 @@ describe("track helpers", () => {
     assert.equal(sameTrack(a1, a2), false);
     assert.equal(sameTrack(a1, null), false);
     assert.equal(sameTrack(undefined, a1), false);
+  });
+  it("tells a payload from a fold file at the same path, and one message's from another's", () => {
+    // A payload's path is `<nid>/<file>`, which a fold could hold too.
+    const file = { nid: "claude-aaaaaaaa", path: "claude-aaaaaaaa/1_0.wav", url: "https://d/f?token=t1" };
+    const payload = { ...file, url: "https://d/p?token=t1", seq: 42 };
+    assert.equal(sameTrack(file, payload), false);
+    assert.equal(sameTrack(payload, { ...payload, url: "https://d/p?token=t2" }), true);
+    assert.equal(sameTrack(payload, { ...payload, seq: 43 }), false);
+  });
+  it("sends a payload's long-press to its message and a fold file's to Files", () => {
+    // The choice behind `trackHref` and the header's and switcher's `onOpen`.
+    assert.equal(isPayloadTrack({ ...a1, seq: 42 }), true);
+    assert.equal(isPayloadTrack(a1), false);
+    assert.equal(isPayloadTrack({ ...a1, seq: undefined }), false);
   });
   it("splits a path into title and folder", () => {
     assert.equal(trackTitle("music/one.mp3"), "one.mp3");

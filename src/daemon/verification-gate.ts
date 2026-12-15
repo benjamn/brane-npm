@@ -119,6 +119,7 @@ export const FREE_ROUTES: readonly string[] = [
   // and stopping refuse a device token outright (a phone cannot run the
   // command), so only agents and the shell, which are never gated, act.
   "GET /api/watches",
+  "GET /api/watches/:id",
   "POST /api/watches",
   "POST /api/watches/:id/stop",
   "POST /api/watches/:id/output",

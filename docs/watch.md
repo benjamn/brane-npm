@@ -43,10 +43,11 @@ arming agent's conversation, like a tool call. When it ends, one event
 lands in that agent's narrative and wakes it.
 
 ```
-brane watch [--label <text>] [--until <regex>] [--timeout <duration>]
-            [--into <nid>] -- <command…>
+brane watch [--label <text>] [--until <regex>] [--fail <regex>]
+            [--timeout <duration>] [--into <nid>] -- <command…>
 brane watch list
 brane watch stop <watch-id>
+brane watch log <watch-id> [--grep <regex>]… [-i] [-C|-A|-B <n>] [--head <n> | --tail <n> | --all] [--raw]
 ```
 
 It is not UNIX `watch`, which re-runs a command on an interval; a watch
@@ -101,10 +102,22 @@ a watch (the operator's call on labels, crush-aj7komzy:34).
 ### How a watch ends
 
 - **Exit:** the event carries the exit code, the duration and the
-  output's last line. The row has the tail.
+  output's last line. The row has the tail. A failure quotes more; see
+  [What a failure quotes](#what-a-failure-quotes).
 - **`--until <regex>`:** fires on the first matching line and kills the
   child. The shell spelling, `tail -f | grep -m1`, hangs after the match
   until `tail` next writes, and agents will hit that.
+- **`--fail <regex>`:** the same, but the watch ends failed: the end kind
+  `fail`, a red row, `brane watch` leaving with 1, and the event a
+  failure's, with the matched line quoted as its first error. It gives
+  `--until` a verdict: `--until 'PASS|FAIL'` ends the same way whichever
+  alternative matched, so the agent had to read the quoted line to know
+  how it went. With both, the first matching line decides, and a line
+  that matches both is a failure, because a false pass costs more than a
+  false failure. Both are JavaScript regexes, which have no `(?i)`:
+  `[Ff]ail` matches either case. An empty one is refused rather than
+  dropped, since a watch meant to fail on a line would otherwise arm with
+  no check at all.
 - **`--timeout`:** a watch that outlives it is killed and its event says
   so. The default is one hour (ordinary CI runs pass 30 minutes); any
   explicit value is allowed. A default protects every agent, where a rule
@@ -115,7 +128,8 @@ a watch (the operator's call on labels, crush-aj7komzy:34).
   the command and reports, so a pane closed in the ordinary way still
   wakes its agent.
 
-`brane watch` leaves with the command's exit code, 0 after `--until`,
+`brane watch` leaves with the command's exit code, 0 after `--until`, 1
+after `--fail`,
 124 after a timeout (as `timeout(1)` does), 127 if the command could not
 start, and 128 plus the signal's number when interrupted.
 
@@ -123,7 +137,12 @@ start, and 128 plus the signal's number when interrupted.
 
 ```
 brane watch --until 'FAIL|PASS' -- tail -f build.log
+brane watch --until 'test result: ok' --fail 'FAILED|panicked' -- tail -n0 -f build.log
 ```
+
+`--until` and `--fail` choose when the watch ends and how; they never
+change what the command prints, what the log keeps or what the row
+shows.
 
 **A condition with no blocking command is polled by the process, not by
 the agent.** The loop goes inside the watch:
@@ -136,6 +155,111 @@ brane watch --label deploy -- sh -c 'until <fetch> -sf https://example.test/heal
 `curl` at the tool layer). The crush twin said it would not have written
 this unprompted (crush-aj7komzy:10), which is why the recipes belong in
 the protocol rule itself and not only here.
+
+## What a failure quotes
+
+The one quoted line is the output's last non-empty line, which is often
+all a clean exit needs, and often the wrong line for a failure: the first
+real use of watches (claude-zpcyprxx:69) had one exit 1 while quoting a
+*passing* semgrep check, so the agent re-queried every time. So when a
+watch fails (a non-zero exit, a kill, a timeout, an interruption), its
+event quotes, in a fenced block in place of the last line:
+
+- **the first line that reads like an error** (`looksLikeError`), which
+  is usually the cause, unless it is already among
+- **the last five non-empty lines**, usually the summary, a run of the
+  same line counted as one (`waiting for checks  ×40`), so a spinner
+  cannot fill it.
+
+"Reads like an error" is a heuristic, and its failure mode is the one the
+excerpt exists to fix: a passing line quoted as the cause. So it is built
+against passes as much as for errors (the table in `src/test/watch.test.ts`
+came from review, claude-vim63yig:25):
+
+- **A test runner's pass is never an error**, whatever its name says:
+  a line opening with `✔`, `✓`, `ok`, `PASS`, Go's `=== RUN` or `---
+  PASS`, or ending `... ok` (cargo) or `PASSED [ 50%]` (pytest).
+  Brane's own suite has tests named after errors, and without this the
+  first one was quoted as its failure.
+- **A zero count is never an error**, on either side: cargo's `0
+  failed` (printed for every passing test binary before the one that
+  failed), node's `fail 0`, `errors: 0`, `no errors`. After the word it
+  must be a lone `0` ending the line or a list item, so `failed 0.5s` and
+  `error: 0 is not a valid id` still are.
+- **An error is** an error word (error, fail, panic, exception, traceback,
+  fatal, any case, not part of a hyphenated name like `error-chain`), a
+  CamelCase error type (`AssertionError`, `TypeError`), or a failure
+  marker (`✖`, `✗`, `not ok`, `npm ERR!`, `Segmentation fault`).
+
+It will still pick an error *message* a passing run prints on purpose (a
+test that simulates a failure and logs it); the exit code is the verdict,
+and the quoted lines are hints. An agent that knows what failure looks
+like in its output can say so with `--fail`: the matched line is then the
+first error, whatever the heuristic found earlier.
+
+Each line carries its number in the log, the number `brane watch log`
+gives it, so the agent can go straight there (`brane watch log 7 --head
+40` past it, or `--grep` around it). The watch's process keeps the
+excerpt as it goes, counting newlines only, so a long line the tail cut
+early keeps the number of the line it is part of; it sends the excerpt
+with its end, and the daemon cuts it to its bounds again (five lines and
+a first error, each clipped to 200 characters, so the worst case stays
+near a kilobyte) and stores it in
+`watches.excerpt`. A malformed one is dropped and costs the watch
+nothing. If the log stopped at its 64 MiB cap before a quoted line, the
+event says so, since that line is not in the log.
+
+Every event whose watch left output in its log ends with the command
+that reads the rest, `more: brane watch log 7`: on the headline after a
+`·` for a one-line end, on a line of its own after a failure's block. It
+is the cheapest way to teach the command, since it appears exactly when
+an agent wants more and costs about thirty characters. A command that
+never started, or one whose process reported no output, gets none. A
+watch ended from outside (a stop, or the daemon's deadline after its
+process went quiet) always gets one: no report of its output reached the
+daemon, and its log may hold an hour of it.
+
+Success, `--until` and a stop stay one line. The quoted lines also ride in
+the event's `meta.watch.lines` as `{n, text}` (and the cap's line as
+`log_stopped_at`), for an agent that reads the JSON and not the markdown.
+The watch's row shows a failure as its headline and last line only: the
+app draws a row's error as plain text, beside a tail that already has the
+quoted lines. The exit code is still the verdict; the lines
+are hints.
+
+## Reading the output: `brane watch log`
+
+The event quotes a line or two, chosen before anyone knew what would
+matter; the agent decides what it wants to read only once it knows how the
+watch ended. `brane watch log <id>` is that second look, and it works on a
+running watch as well as an ended one.
+
+- **It reads the log as the row does.** The log keeps the raw bytes
+  (colour escapes, a progress bar's every state), which is noise to a
+  model; each line is cleaned with `displayLine`, the same function the
+  tail and `--until` use. `--raw` gives the bytes as written.
+- **Every line is numbered from 1**, by the log's own newlines. These are
+  the numbers the end event quotes, so `n:` in the event is line `n` here.
+- **Its flags are grep's**, because every model already knows them:
+  `--grep` (or `-e`, repeatable, any may match), `-i`, `-C` / `-A` / `-B
+  <n>` (attached too: `-C2`), and grep's output form: `12:` a match, `13-`
+  context, `--` between runs. A line that matches is always marked `:`,
+  even when it shows only as another match's context. `--head` and
+  `--tail` count lines, or matching lines when grepping. With neither, the
+  last 100; `--all` for everything. What was left out goes to stderr, so
+  stdout stays the lines alone. `-n` is refused with a pointer to `--head`
+  / `--tail`: grep's `-n` numbers lines, which this always does, and
+  head's is a count. `-i` and the context flags without `--grep` are
+  refused rather than ignored.
+- **The CLI reads the file; the daemon says where it is.** `GET
+  /api/watches/:id` answers with the watch as `list` shows it, its log's
+  path included, to the agent `list` would show it to and to the shell; a
+  device is refused, as for every watch route. The log is written by the
+  watch's own process, on this machine, so reading it is the CLI's work,
+  not the daemon's.
+
+`list`, `stop` and `log` are subcommands, so a program of one of those
+names (macOS's `log stream`, say) is watched after `--`.
 
 ## Waking
 
@@ -287,7 +411,9 @@ clean exit into a "timed out" an hour later (claude-aotarnv6:7).
 **The event is announced without the mentions scan.** It goes through
 `announceEvent()` with no recorder, since its text quotes a command's
 output and an `@nid` in a build log must wake nobody. The last line is
-quoted as inline code, so the app renders no link or image from it. The
+quoted as inline code, and a failure's lines as a fenced block whose fence
+outruns any backticks in them, so the app renders no link or image from
+either. The
 app draws a `watch` event as a system line (`isSystemEvent`), and the
 row as a tool call named `watch (<label>)` whose arg line is the command:
 no app change was needed.
@@ -306,6 +432,15 @@ help. `src/cli.ts` now runs the command directly when those flags appear
 only after `--`, which fixes `brane spawn -- --help` too, and always for
 `brane watch`, whose own `--help` says more than citty's generated usage
 (`src/cli-args.ts`).
+
+**`brane watch log`, the failure quote and the hint, end to end**
+(claude-vim63yig, December 2026), against a sandbox daemon built from the
+branch: a failing script's event quoted its lines with log numbers (a
+spinner line as `×3`, an `AssertionError` as the error, passing lines
+named after errors left out) and its meta carried them; `watch log` with
+no flags, `--grep error -i -C1` and `--tail 2` printed the numbers the
+event quoted; an unknown id and `-C` without `--grep` were refused; a
+success stayed one line with its hint.
 
 **Verified** against a sandbox daemon (its own `HOME`, loopback only):
 an exit, `--until` on an endless loop, a timeout, a missing program, the

@@ -9,7 +9,15 @@ import type { AddressInfo } from "node:net";
 import type Database from "better-sqlite3";
 
 import { createTestDb } from "./helpers.js";
-import { ownCertWarning, parsePublicUrl, publicUrlProblem, publicUrlRefusal, relyingPartyFor } from "../public-url.js";
+import {
+  ownCertWarning,
+  parsePublicUrl,
+  proxyHoldsTailnetPort,
+  publicUrlPort,
+  publicUrlProblem,
+  publicUrlRefusal,
+  relyingPartyFor,
+} from "../public-url.js";
 import { configSetRefusal } from "../commands/config.js";
 import { buildMeldUrl } from "../commands/meld.js";
 import { isLoopbackRequest } from "../daemon/server.js";
@@ -62,6 +70,26 @@ describe("a daemon with its own certificate behind serve", () => {
   it("is warned about, since it answers serve's plain HTTP with nothing", () => {
     assert.match(ownCertWarning(true) ?? "", /502/);
     assert.equal(ownCertWarning(false), null);
+  });
+});
+
+describe("a daemon behind serve on its own port", () => {
+  it("reads the public URL's port, 443 when it names none", () => {
+    assert.equal(publicUrlPort(parsePublicUrl("https://box.tailnet-1234.ts.net:49495")!), 49495);
+    assert.equal(publicUrlPort(parsePublicUrl("https://box.tailnet-1234.ts.net")!), 443);
+  });
+
+  it("leaves the tailnet to the proxy when public_url is on the daemon's port", () => {
+    // serve --https=49495 http://127.0.0.1:49495 listens on the tailnet at
+    // 49495: binding it too is EADDRINUSE, or locks serve out at boot.
+    assert.equal(proxyHoldsTailnetPort(parsePublicUrl("https://box.tailnet-1234.ts.net:49495"), 49495), true);
+  });
+
+  it("keeps the tailnet when public_url is on another port, or unset", () => {
+    assert.equal(proxyHoldsTailnetPort(parsePublicUrl("https://box.tailnet-1234.ts.net"), 49495), false);
+    assert.equal(proxyHoldsTailnetPort(parsePublicUrl("https://box.tailnet-1234.ts.net:8443"), 49495), false);
+    assert.equal(proxyHoldsTailnetPort(null, 49495), false);
+    assert.equal(proxyHoldsTailnetPort(parsePublicUrl("https://box.tailnet-1234.ts.net:443"), 0), false);
   });
 });
 

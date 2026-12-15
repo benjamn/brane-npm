@@ -51,6 +51,28 @@ export function parsePublicUrl(value: string | null | undefined): PublicUrl | nu
   return { origin: url.origin, host: url.hostname.toLowerCase(), hostPort: url.host.toLowerCase() };
 }
 
+/** The port devices reach `public_url` on: its explicit port, else 443. */
+export function publicUrlPort(publicUrl: PublicUrl): number {
+  const port = new URL(publicUrl.origin).port;
+  return port ? Number(port) : 443;
+}
+
+/** Whether a proxy holds the daemon's own port on the tailnet, so the daemon
+ *  must listen on loopback only.
+ *
+ *  The recipe for an account Tailscale won't certify is `tailscale serve
+ *  --https=P http://127.0.0.1:P` with `public_url` `https://<name>:P`: serve
+ *  listens on this machine's tailnet addresses at P, the daemon's own port.
+ *  A daemon that also tries to bind them gets EADDRINUSE when serve is
+ *  already up (and, when it wins the race at boot, locks serve out). That
+ *  stopped being hypothetical with Tailscale 1.106.5, whose read-only
+ *  LocalAPI token lets a standard account's `tailscale status` see the
+ *  tailnet again. A `public_url` on another port leaves the daemon's port to
+ *  the daemon. Not under `--bind`, which is the operator's own choice. */
+export function proxyHoldsTailnetPort(publicUrl: PublicUrl | null, daemonPort: number): boolean {
+  return publicUrl !== null && daemonPort > 0 && publicUrlPort(publicUrl) === daemonPort;
+}
+
 /** The passkey relying party a daemon offers (src/daemon/verification-ceremony.ts),
  *  from its `public_url` and its own certificate's host and port.
  *

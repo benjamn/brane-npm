@@ -18,10 +18,18 @@
 
 export interface JukeboxTrack {
   nid: string;
+  /** A fold file's path, or a payload's (`<nid>/<file>`, under
+   *  `/api/payloads/`). */
   path: string;
-  /** The raw file URL, token included. Identity is `nid` + `path`; the URL is
-   *  what the engine loads and may differ between two loads of one file. */
+  /** The raw file URL, token included. Identity is `nid` + `path` + `seq`;
+   *  the URL is what the engine loads and may differ between two loads of
+   *  one file. */
   url: string;
+  /** Set for a payload: the message it came in, which is where a long-press
+   *  on any dial holding it goes back to. Absent for a fold file, which opens
+   *  in the Files view. Part of identity, so a payload never passes for a
+   *  fold file that happens to share its path. */
+  seq?: number;
 }
 
 export type PlaybackStatus = "loading" | "playing" | "paused" | "ended" | "error";
@@ -36,7 +44,13 @@ export interface JukeboxEntry {
 }
 
 export function sameTrack(a: JukeboxTrack | null | undefined, b: JukeboxTrack | null | undefined): boolean {
-  return !!a && !!b && a.nid === b.nid && a.path === b.path;
+  return !!a && !!b && a.nid === b.nid && a.path === b.path && a.seq === b.seq;
+}
+
+/** A payload's track, which a long-press takes back to its message, rather
+ *  than a fold file's, which opens in the Files view. */
+export function isPayloadTrack(track: JukeboxTrack): track is JukeboxTrack & { seq: number } {
+  return typeof track.seq === "number" && track.seq > 0;
 }
 
 /** The file's name, for the card row and the OS's now-playing card. */

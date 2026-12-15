@@ -52,8 +52,8 @@ than the view's state, because 🔎 loads them too.
 
 ## The jukebox
 
-An audio file opens as a card with a dial (`AudioCard` in
-`expo/components/FilesView.tsx`, `NowPlayingDial` beside it), not the
+An audio file opens as a card with a dial (`expo/components/AudioCard.tsx`,
+`NowPlayingDial` inside it), not the
 browser's `<audio controls>`: the browser's widget can't be styled, and a
 control that lives inside one Files pane can't be seen from anywhere else.
 Both were tried first (#623), and three things followed: nothing outside that
@@ -89,14 +89,27 @@ holds one. The Files card is the same dial, larger, with the title, the
 clock, and **✕ Stop**, which takes the track off the jukebox; a track is
 stopped in its narrative, not from the list.
 
-Every dial but the Files card's is also the way back to the file. A
-long-press (`LONG_PRESS_MS`, held within the tap slop) opens the track's file
-in its narrative's Files tab: from the list card, or from another narrative's
-switcher row, as a push (`fileHref`), so Back returns; from the header, or
-the switcher row of the narrative you are in, through the screen's own
-`updateFilesParams`, the way a file link in the chat opens, since that is a
-view change and not a jump ([View URLs](view-urls.md)). The Files card has no
-long-press: it is the file.
+An audio *payload* in the chat gets the same card, in the message, with a ⤓
+link to download it beside ([Web App](web-app.md)). It goes on the jukebox
+in the slot of the narrative you are reading, so it is one rack with the
+Files view's tracks: it replaces a file playing there, it keeps playing
+wherever you go, and the header, switcher and list-card dials show it. Its
+track carries the message's `seq`, which is part of the track's identity
+(`sameTrack`), so a payload never passes for a fold file that happens to
+share its `<nid>/<file>` path.
+
+Every dial but a card's is also the way back to where the track came from
+(`trackHref` in `expo/lib/routes.ts`). A long-press (`LONG_PRESS_MS`, held
+within the tap slop) opens a fold file in its narrative's Files tab: from the
+list card, or from another narrative's switcher row, as a push (`fileHref`),
+so Back returns; from the header, or the switcher row of the narrative you
+are in, through the screen's own `updateFilesParams`, the way a file link in
+the chat opens, since that is a view change and not a jump ([View
+URLs](view-urls.md)). A payload's long-press goes to its message
+(`?scrollToSeq=`), always as a push, even in the narrative you are reading,
+as every `nid:seq` link is. A card has no long-press: it is the file. The
+list card's now-playing row (`NowPlayingRow`), where the title is a link,
+goes the same way.
 
 The dial is the progress ring, the play/pause button and the scrubber in one
 (`src/shared/audio-dial.ts` holds the math, `src/test/audio-dial.test.ts`
@@ -139,11 +152,13 @@ pointer events and don't need them. Playback with the app in
 the background is not promised, and on an iOS home-screen install it varies
 by version.
 
-The list of audio extensions lives twice, `MIME_TYPES` in
-`src/daemon/server.ts` and `isAudioPath` in `FilesView.tsx`, and they are kept
-in step by hand: the daemon's entry is what makes the JSON say
-`binary: true` with no hex page (the `audio/*` arm of `rendersFromRaw`), and
-the client's is what picks the card. The audio check sits before the "too
+The list of audio extensions is one table, `AUDIO_PAYLOAD_MIME` in
+`src/shared/payload-inline.ts`, read three ways: the daemon spreads it into
+`MIME_TYPES` (`src/daemon/server.ts`), which is what makes the JSON say
+`binary: true` with no hex page (the `audio/*` arm of `rendersFromRaw`) and
+what types a payload; `isAudioPayload` picks the card in the Files view; and
+the same predicate picks it in the chat. (It used to live twice, kept in step
+by hand.) The audio check sits before the "too
 large" check in `FileView`: a song is past the inline limit by nature, and it
 streams rather than loads. 🔎 is not offered on audio, as it isn't on images.
 Media Session metadata (`title` from the file name, `artist` from its folder)

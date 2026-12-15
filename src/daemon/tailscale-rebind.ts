@@ -55,3 +55,56 @@ export function addressesToBind(bound: Iterable<string>, probed: readonly string
   }
   return out;
 }
+
+/**
+ * Delay before the first re-probe. Normally `nextProbeDelay(null, seen)`; but
+ * when startup saw Tailscale and still left an address unbound, the steady
+ * 60 s would be a long wait for an interface that was merely slow to come up
+ * at boot, so the first retry comes at the initial delay. From then on the
+ * ordinary schedule applies.
+ */
+export function firstProbeDelay(seen: boolean, unbound: number): number {
+  return seen && unbound > 0 ? TAILSCALE_PROBE_INITIAL_MS : nextProbeDelay(null, seen);
+}
+
+/**
+ * A tailnet address that won't bind must never take the daemon down: loopback
+ * is the only bind startup requires (claude-8eup3v59:3, where `tailscale serve`
+ * held the daemon's port on the tailnet and the EADDRINUSE killed startup).
+ * Returns a function that binds each address in turn, never throws, warns once
+ * per address and reason (not once a minute from every probe), names
+ * `public_url` when something else holds the address, and resolves to the
+ * addresses that did not bind. `bind` and `warn` are injected so
+ * `src/test/tailscale-rebind.test.ts` can pin this without sockets.
+ */
+export function tailnetBinder(opts: {
+  bind: (addr: string) => Promise<void>;
+  warn: (message: string) => void;
+  port: () => number;
+}): (addrs: readonly string[]) => Promise<string[]> {
+  const warned = new Map<string, string>();
+  return async (addrs) => {
+    const failed: string[] = [];
+    for (const addr of addrs) {
+      try {
+        await opts.bind(addr);
+        warned.delete(addr);
+      } catch (err) {
+        failed.push(addr);
+        const why = String(err);
+        if (warned.get(addr) === why) continue;
+        warned.set(addr, why);
+        const held = (err as NodeJS.ErrnoException | null)?.code === "EADDRINUSE";
+        opts.warn(
+          `[tailscale] could not bind ${addr} (port ${opts.port()}): ${why}` +
+            (held
+              ? " — something else holds it; if that is `tailscale serve` in front of this daemon, " +
+                'set public_url to the URL it serves (docs/tailscale.md, "Behind a proxy") and restart'
+              : "") +
+            "; will retry on later probes",
+        );
+      }
+    }
+    return failed;
+  };
+}

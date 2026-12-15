@@ -65,9 +65,11 @@ export const AGENT_ROUTES: readonly string[] = [
   // Bound to the token's own narrative where the upgrade is handled.
   "GET /ws/mcp",
   // `brane watch` (docs/watch.md): an agent arms a watch in its own
-  // narrative only, and lists and stops its own (src/daemon/watch-routes.ts).
+  // narrative only, and lists, reads and stops its own
+  // (src/daemon/watch-routes.ts).
   "POST /api/watches",
   "GET /api/watches",
+  "GET /api/watches/:id",
   "POST /api/watches/:id/stop",
 ];
 

@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { payloadResponse } from "../daemon/payload-serve.js";
-import { VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
+import { AUDIO_PAYLOAD_MIME, VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
 
-const MIME: Record<string, string> = { ".png": "image/png", ".txt": "text/plain", ...VIDEO_PAYLOAD_MIME };
+const MIME: Record<string, string> = { ".png": "image/png", ".txt": "text/plain", ...VIDEO_PAYLOAD_MIME, ...AUDIO_PAYLOAD_MIME };
 
 async function body(stream: Readable): Promise<string> {
   const parts: Buffer[] = [];
@@ -21,7 +21,7 @@ describe("payloadResponse", () => {
 
   before(() => {
     dir = mkdtempSync(join(tmpdir(), "brane-payload-serve-"));
-    for (const name of ["clip.mp4", "shot.png", "notes.txt", "empty.mp4"]) {
+    for (const name of ["clip.mp4", "shot.png", "song.mp3", "notes.txt", "empty.mp4"]) {
       writeFileSync(join(dir, name), name === "empty.mp4" ? "" : bytes);
     }
     mkdirSync(join(dir, "sub.mp4"));
@@ -65,14 +65,21 @@ describe("payloadResponse", () => {
     assert.equal(empty.status, 416);
   });
 
-  test("images and videos are inline; everything else is an attachment", async () => {
-    for (const name of ["clip.mp4", "shot.png"]) {
+  test("images, videos and audio are inline; everything else is an attachment", async () => {
+    for (const name of ["clip.mp4", "shot.png", "song.mp3"]) {
       const r = await payloadResponse(join(dir, name), name, undefined, MIME);
       assert.ok(!("error" in r));
       assert.equal(r.headers["Content-Disposition"], undefined, name);
       assert.equal(r.headers["Content-Security-Policy"], "sandbox", name);
       r.stream.destroy();
     }
+    // Safari's first request for audio is this probe, and it plays nothing
+    // until the answer is a 206 of the type it asked for.
+    const song = await payloadResponse(join(dir, "song.mp3"), "song.mp3", "bytes=0-1", MIME);
+    assert.ok(!("error" in song));
+    assert.equal(song.status, 206);
+    assert.equal(song.headers["Content-Type"], "audio/mpeg");
+    song.stream.destroy();
     const txt = await payloadResponse(join(dir, "notes.txt"), "notes.txt", "bytes=0-1", MIME);
     assert.ok(!("error" in txt));
     assert.equal(txt.headers["Content-Disposition"], 'attachment; filename="notes.txt"');

@@ -7,6 +7,40 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.23 - 2026-12-15
+
+A `brane watch` that says why it failed, audio that plays in the chat,
+and a daemon behind `tailscale serve` that starts again on Tailscale
+1.106.5.
+
+- When a watch fails, the event that wakes the agent quotes the first
+  line that reads like an error and the last few lines, each numbered,
+  instead of only the last line, which on a failure could be a passing
+  one. `brane watch log <id>` reads the rest of the output with the
+  same line numbers and grep's flags (`--grep`, `-i`, `-C`, `--tail`),
+  while the watch runs or after
+  ([#714](https://github.com/benjamn/brane/pull/714)).
+- `brane watch --fail <regex>` ends a watch as a failure at the first
+  matching line: the command is stopped, the row turns red, `brane
+  watch` exits 1, and the matched line is quoted. Paired with
+  `--until`, the verdict is in the event rather than in a line the
+  agent has to read. A watch ended by `--until` or `--fail` now quotes
+  the line that matched, not output that arrived after it
+  ([#715](https://github.com/benjamn/brane/pull/715)).
+- A daemon behind `tailscale serve` on its own port no longer exits at
+  startup with `EADDRINUSE`. Tailscale 1.106.5 lets a standard macOS
+  account see the tailnet again, so the daemon tried to bind the port
+  `serve` already holds. With `public_url` on the daemon's own port, it
+  now listens on loopback only and leaves the certificate to the proxy.
+  Any tailnet address it cannot bind is logged and retried, never fatal
+  ([#716](https://github.com/benjamn/brane/pull/716)).
+- An audio payload in a message (`.mp3`, `.m4a`, `.flac`, `.wav` and
+  the like) plays in the chat on the same dial card the Files view
+  shows, instead of a download chip. It plays on the jukebox, so it
+  keeps playing as you move around the app, and a long-press on a
+  playing dial scrolls back to its message
+  ([#717](https://github.com/benjamn/brane/pull/717)).
+
 ## 0.3.22 - 2026-12-10
 
 `brane watch`, so an agent waiting on CI or a build hears about it

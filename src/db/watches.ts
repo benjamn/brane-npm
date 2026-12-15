@@ -38,6 +38,8 @@ export interface WatchRow {
   /** The command's argv, as JSON. */
   command: string;
   until_re: string | null;
+  /** `--fail`: a line matching it ends the watch as failed. */
+  fail_re: string | null;
   timeout_ms: number;
   secret_hash: string;
   log_path: string | null;
@@ -50,6 +52,64 @@ export interface WatchRow {
   ended_by: string | null;
   last_line: string | null;
   event_seq: number | null;
+  /** The lines a failed watch's event quotes, as JSON (`WatchExcerpt`). */
+  excerpt: string | null;
+}
+
+/** One quoted line of output, with its line number in the log (what
+ *  `brane watch log` numbers it) and, for a line repeated back to back,
+ *  how many times it came. */
+export interface ExcerptLine {
+  n: number;
+  text: string;
+  repeat?: number;
+}
+
+/** What a watch's process quotes from its output for the end event: the
+ *  last few non-empty lines, and the first that reads like an error, which
+ *  is often the cause where the last lines are the summary. */
+export interface WatchExcerpt {
+  lines: ExcerptLine[];
+  first_error?: ExcerptLine;
+  /** The log stopped at its size cap after this many whole lines; a
+   *  quoted line past it is not in the log. */
+  log_stopped_at?: number;
+}
+
+/** How many lines an excerpt keeps from the end of the output, and how
+ *  long each may be: shorter than `last_line`, so the worst case of six
+ *  lines stays near a kilobyte. The log has the rest. */
+export const EXCERPT_LINES = 5;
+export const EXCERPT_LINE_CHARS = 200;
+
+/** A line a test runner prints for a pass, or to start a test: `✔ name`,
+ *  `ok 12 - name`, jest's `PASS`, Go's `=== RUN` and `--- PASS:`,
+ *  cargo's `test name ... ok`, pytest's `name PASSED [ 50%]`. Its name may
+ *  say "error" (`✔ MCP tool errors use sendToolError`, `TestParseError`),
+ *  and it is still a pass. */
+const PASS_LINE_RE =
+  /^\s*(?:[✔✓√]|ok\b|PASS(?:ED)?\b|=== RUN\b|--- PASS\b)|\.\.\. ok\s*$|\bPASSED(?:\s+\[\s*\d+%\])?\s*$/;
+/** Markers that open a failure, whatever words follow them. */
+const FAIL_MARK_RE = /^\s*(?:[✖✗✘]|not ok\b)|\bERR!|Segmentation fault|\(core dumped\)/;
+/** An error type in CamelCase (`AssertionError`, `TypeError`), which the
+ *  word test below misses because `Error` is not a word of its own there. */
+const ERROR_TYPE_RE = /\b[A-Z][A-Za-z]*Error\b/;
+/** An error word, but not as a zero count on either side (cargo's `0
+ *  failed`, node's `fail 0`, `errors: 0`, `Failed: 0, Passed: 12`), nor
+ *  as part of a hyphenated name (`error-chain`). A count after the word is
+ *  a lone `0` that ends the line or a list item: `failed 0.5s` and
+ *  `error: 0 is not a valid id` are errors. */
+const ERROR_WORD_RE =
+  /(?<!\b(?:0|no) )\b(?:errors?|fail(?:s|ed|ure|ures|ing)?|panic(?:s|ked)?|exception|traceback|fatal)\b(?!-)(?!:?\s*0(?=\s*$|[,;)\]]))/i;
+
+/** Whether a line reads like an error, for an excerpt's `first_error`:
+ *  the cause, where the last lines are usually the summary. A pass is
+ *  never one, whatever its name says, and neither is a zero count, so a
+ *  suite's own passing tests cannot be quoted as its failure, which is
+ *  the mistake the excerpt exists to stop (claude-zpcyprxx:69). */
+export function looksLikeError(line: string): boolean {
+  if (PASS_LINE_RE.test(line)) return false;
+  return FAIL_MARK_RE.test(line) || ERROR_TYPE_RE.test(line) || ERROR_WORD_RE.test(line);
 }
 
 /** How a watch ended.
@@ -57,15 +117,17 @@ export interface WatchRow {
  * - `exit`: the command exited (or was killed by a signal it was not sent
  *   by the watch).
  * - `until`: a line matched `--until`, and the command was stopped.
+ * - `fail`: a line matched `--fail`, and the command was stopped. A
+ *   failure, like a non-zero exit: the verdict the agent asked for.
  * - `timeout`: it outlived `--timeout`. When the daemon is the one that
  *   noticed, the watch's process had stopped reporting.
  * - `stopped`: `brane watch stop`, by the arming agent or the operator.
  * - `interrupted`: the watch's own process was told to stop (the harness
  *   killed the background job, or ^C).
  * - `error`: the command could not be started. */
-export type WatchEndKind = "exit" | "until" | "timeout" | "stopped" | "interrupted" | "error";
+export type WatchEndKind = "exit" | "until" | "fail" | "timeout" | "stopped" | "interrupted" | "error";
 
-export const WATCH_END_KINDS: readonly WatchEndKind[] = ["exit", "until", "timeout", "stopped", "interrupted", "error"];
+export const WATCH_END_KINDS: readonly WatchEndKind[] = ["exit", "until", "fail", "timeout", "stopped", "interrupted", "error"];
 
 /** One hour: ordinary CI runs pass 30 minutes. A default protects every
  *  agent, where a rule protects only the ones that remember it. */
@@ -124,6 +186,7 @@ export interface ArmWatchOpts {
   command: string[];
   label?: string | null;
   until?: string | null;
+  fail?: string | null;
   timeoutMs?: number;
   /** Where the full output is written: `<logDir>/<id>.log`. */
   logDir: string;
@@ -137,8 +200,11 @@ export function validateArm(opts: {
   command: unknown;
   label?: unknown;
   until?: unknown;
+  fail?: unknown;
   timeoutMs?: unknown;
-}): { command: string[]; label: string | null; until: string | null; timeoutMs: number } | { error: string } {
+}):
+  | { command: string[]; label: string | null; until: string | null; fail: string | null; timeoutMs: number }
+  | { error: string } {
   const { command } = opts;
   if (!Array.isArray(command) || command.length === 0 || !command.every((a) => typeof a === "string")) {
     return { error: "command must be a non-empty array of strings (brane watch -- <command…>)" };
@@ -155,16 +221,10 @@ export function validateArm(opts: {
       return { error: `label is longer than ${MAX_WATCH_LABEL_CHARS} characters` };
     }
   }
-  let until: string | null = null;
-  if (opts.until !== undefined && opts.until !== null) {
-    if (typeof opts.until !== "string" || opts.until === "") return { error: "until must be a non-empty regex" };
-    try {
-      new RegExp(opts.until);
-    } catch (err) {
-      return { error: `until is not a valid regex: ${err instanceof Error ? err.message : String(err)}` };
-    }
-    until = opts.until;
-  }
+  const until = validRegex("until", opts.until);
+  if (typeof until === "object" && until !== null) return until;
+  const fail = validRegex("fail", opts.fail);
+  if (typeof fail === "object" && fail !== null) return fail;
   let timeoutMs = DEFAULT_WATCH_TIMEOUT_MS;
   if (opts.timeoutMs !== undefined && opts.timeoutMs !== null) {
     if (typeof opts.timeoutMs !== "number" || !Number.isInteger(opts.timeoutMs) || opts.timeoutMs <= 0) {
@@ -173,7 +233,20 @@ export function validateArm(opts: {
     if (opts.timeoutMs > MAX_WATCH_TIMEOUT_MS) return { error: "timeout is longer than a week" };
     timeoutMs = opts.timeoutMs;
   }
-  return { command: command as string[], label, until, timeoutMs };
+  return { command: command as string[], label, until, fail, timeoutMs };
+}
+
+/** `--until` or `--fail` as arming sends it: absent, or a regex that
+ *  compiles. */
+function validRegex(name: string, value: unknown): string | null | { error: string } {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value === "") return { error: `${name} must be a non-empty regex` };
+  try {
+    new RegExp(value);
+  } catch (err) {
+    return { error: `${name} is not a valid regex: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  return value;
 }
 
 /** Arm a watch: its row, and the secret its process will present. The
@@ -200,8 +273,8 @@ export function armWatch(
     }
     const info = db
       .prepare(
-        `INSERT INTO watches (narrative_id, armed_by, label, command, until_re, timeout_ms, secret_hash, armed_at, deadline_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO watches (narrative_id, armed_by, label, command, until_re, fail_re, timeout_ms, secret_hash, armed_at, deadline_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         opts.narrativeId,
@@ -209,6 +282,7 @@ export function armWatch(
         opts.label ?? null,
         JSON.stringify(opts.command),
         opts.until ?? null,
+        opts.fail ?? null,
         timeoutMs,
         hashWatchSecret(secret),
         now,
@@ -247,6 +321,7 @@ export interface WatchEnd {
   /** Who ended it, for `stopped`: a narrative id or `operator`. */
   by?: string | null;
   lastLine?: string | null;
+  excerpt?: WatchExcerpt | null;
   now?: number;
 }
 
@@ -256,7 +331,7 @@ export function endWatch(db: Database.Database, id: number, end: WatchEnd): Watc
   const now = end.now ?? Date.now();
   const info = db
     .prepare(
-      `UPDATE watches SET ended_at = ?, end_kind = ?, exit_code = ?, signal = ?, ended_by = ?, last_line = ?
+      `UPDATE watches SET ended_at = ?, end_kind = ?, exit_code = ?, signal = ?, ended_by = ?, last_line = ?, excerpt = ?
         WHERE id = ? AND ended_at IS NULL`,
     )
     .run(
@@ -266,6 +341,7 @@ export function endWatch(db: Database.Database, id: number, end: WatchEnd): Watc
       end.signal ?? null,
       end.by ?? null,
       end.lastLine === undefined || end.lastLine === null ? null : clipLine(end.lastLine),
+      end.excerpt ? JSON.stringify(end.excerpt) : null,
       id,
     );
   return info.changes === 1 ? readWatch(db, id) : null;
@@ -309,6 +385,7 @@ export function watchSummary(row: WatchRow): Record<string, unknown> {
     armed_at: row.armed_at,
     deadline_at: row.deadline_at,
     ...(row.until_re ? { until: row.until_re } : {}),
+    ...(row.fail_re ? { fail: row.fail_re } : {}),
     ...(row.log_path ? { log: row.log_path } : {}),
     ...(row.ended_at !== null
       ? {
@@ -322,10 +399,103 @@ export function watchSummary(row: WatchRow): Record<string, unknown> {
   };
 }
 
+/** An excerpt as a watch's process sent it, checked and cut to what one
+ *  may hold: at most `EXCERPT_LINES` lines, each clipped as `last_line`
+ *  is. Null for anything malformed or empty; an excerpt is a courtesy, and
+ *  a bad one never costs the watch its end. */
+export function validateExcerpt(raw: unknown): WatchExcerpt | null {
+  const line = (v: unknown): ExcerptLine | null => {
+    if (typeof v !== "object" || v === null) return null;
+    const { n, text, repeat } = v as Record<string, unknown>;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || typeof text !== "string") return null;
+    return {
+      n,
+      text: clipLine(text, EXCERPT_LINE_CHARS),
+      ...(typeof repeat === "number" && Number.isInteger(repeat) && repeat > 1 ? { repeat } : {}),
+    };
+  };
+  if (typeof raw !== "object" || raw === null) return null;
+  const { lines, first_error, log_stopped_at } = raw as Record<string, unknown>;
+  const kept = Array.isArray(lines) ? lines.slice(-EXCERPT_LINES).map(line) : [];
+  if (kept.some((l) => l === null)) return null;
+  const first = first_error === undefined || first_error === null ? null : line(first_error);
+  if (kept.length === 0 && !first) return null;
+  const stopped = typeof log_stopped_at === "number" && Number.isInteger(log_stopped_at) && log_stopped_at >= 0 ? log_stopped_at : null;
+  return {
+    lines: kept as ExcerptLine[],
+    ...(first ? { first_error: first } : {}),
+    ...(stopped !== null ? { log_stopped_at: stopped } : {}),
+  };
+}
+
+/** A stored excerpt, or null. */
+export function readExcerpt(row: Pick<WatchRow, "excerpt">): WatchExcerpt | null {
+  if (!row.excerpt) return null;
+  try {
+    return validateExcerpt(JSON.parse(row.excerpt));
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a watch's end is one its agent has to look into: the command
+ *  failed, matched `--fail`, ran out of time, or was cut short. A clean
+ *  exit, `--until` and a deliberate stop are not. */
+export function watchFailed(row: Pick<WatchRow, "end_kind" | "exit_code">): boolean {
+  switch (row.end_kind) {
+    case "exit":
+      return row.exit_code !== 0;
+    case "fail":
+    case "timeout":
+    case "interrupted":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** What a failed watch's event quotes: its first error, when that is not
+ *  already among the last lines, then the last lines. Null when there is
+ *  nothing to quote, or the watch did not fail. */
+export function quotedLines(
+  row: WatchRow,
+): { first: ExcerptLine | null; last: ExcerptLine[]; logStoppedAt: number | null } | null {
+  if (!watchFailed(row)) return null;
+  const excerpt = readExcerpt(row);
+  if (!excerpt) return null;
+  const { lines, first_error } = excerpt;
+  const first = first_error && !lines.some((l) => l.n === first_error.n) ? first_error : null;
+  const all = first ? [first, ...lines] : lines;
+  // Said only when it matters: when a quoted line is past it.
+  const cut = excerpt.log_stopped_at;
+  const logStoppedAt = cut !== undefined && all.some((l) => l.n > cut) ? cut : null;
+  return { first, last: lines, logStoppedAt };
+}
+
+/** Quoted lines as a fenced block: right-aligned numbers, `…` between the
+ *  first error and the last lines when lines lie between them, `×n` on a
+ *  line repeated back to back. The fence outruns any backticks in the
+ *  output, which is content, never markdown. */
+function quoteBlock({ first, last }: { first: ExcerptLine | null; last: ExcerptLine[] }): string {
+  const all = first ? [first, ...last] : last;
+  const width = String(Math.max(...all.map((l) => l.n))).length;
+  const row = (l: ExcerptLine) => `${String(l.n).padStart(width)}: ${l.text}${l.repeat ? `  ×${l.repeat}` : ""}`;
+  const body: string[] = [];
+  if (first) {
+    body.push(row(first));
+    if (last.length > 0 && last[0].n > first.n + 1) body.push(`${" ".repeat(width)}  …`);
+  }
+  body.push(...last.map(row));
+  const text = body.join("\n");
+  const longest = Math.max(2, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length));
+  const fence = "`".repeat(longest + 1);
+  return `${fence}\n${text}\n${fence}`;
+}
+
 /** Cut one line of output to what a stored line may hold. */
-export function clipLine(line: string): string {
+export function clipLine(line: string, max = MAX_WATCH_LINE_CHARS): string {
   const flat = line.replace(/[\r\n]+/g, " ").trimEnd();
-  return flat.length > MAX_WATCH_LINE_CHARS ? `${flat.slice(0, MAX_WATCH_LINE_CHARS)}…` : flat;
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 /** Keep the last `MAX_WATCH_TAIL_BYTES` of a tail, starting on a line. */
@@ -365,10 +535,9 @@ function byWhom(by: string | null): string {
   return by;
 }
 
-/** The one line a watch's end writes into its narrative. It is what an
- *  agent wakes to, so it says what happened, how long it took, and the
- *  output's last line, which is often all a clean exit needs. */
-export function watchEventText(row: WatchRow): string {
+/** Which watch, and how it ended after how long: `watch 7 (ci) exited 1
+ *  after 12m`. */
+export function watchHeadline(row: WatchRow): string {
   const name = `watch ${row.id}${row.label ? ` (${row.label})` : ""}`;
   const elapsed = formatElapsed((row.ended_at ?? row.armed_at) - row.armed_at);
   let what: string;
@@ -381,6 +550,9 @@ export function watchEventText(row: WatchRow): string {
       break;
     case "until":
       what = `matched --until after ${elapsed}`;
+      break;
+    case "fail":
+      what = `matched --fail after ${elapsed}`;
       break;
     case "timeout":
       what = row.ended_by === "daemon"
@@ -399,8 +571,47 @@ export function watchEventText(row: WatchRow): string {
     default:
       what = `ended after ${elapsed}`;
   }
+  return `${name} ${what}`;
+}
+
+/** Where to read the rest: the command itself, at the moment an agent
+ *  needs it, which is the cheapest way to teach it. Only when there is a
+ *  log that may have something in it: a command that never started has
+ *  none, and one whose process reported no output left it empty. A watch
+ *  ended from outside (a stop, or the daemon's deadline after its process
+ *  went quiet) carries no report of its output, and its log may hold an
+ *  hour of it, so it always gets one (claude-vim63yig:30). */
+function moreHint(row: WatchRow): string | null {
+  if (!row.log_path || row.end_kind === "error") return null;
+  const endedOutside = row.ended_by !== null;
+  if (!endedOutside && !row.last_line && !row.excerpt) return null;
+  return `more: ${codeSpan(`brane watch log ${row.id}`)}`;
+}
+
+/** The one line a watch's end writes into its narrative. It is what an
+ *  agent wakes to, so it says what happened, how long it took, and the
+ *  output's last line, which is often all a clean exit needs. */
+export function watchEventText(row: WatchRow): string {
+  // A failure quotes its lines, the last among them, so the headline
+  // need not repeat it.
+  const quoted = quotedLines(row);
+  const more = moreHint(row);
+  if (quoted) {
+    const cut =
+      quoted.logStoppedAt !== null
+        ? `\nThe log stopped at its size cap after line ${quoted.logStoppedAt}; later lines are not in it.`
+        : "";
+    return `${watchHeadline(row)}\n${quoteBlock(quoted)}${cut}${more ? `\n${more}` : ""}`;
+  }
+  return `${watchEndLine(row)}${more ? ` · ${more}` : ""}`;
+}
+
+/** The end in one line: the headline and the output's last line. What a
+ *  failed watch's row shows as its error, where a fenced block would be
+ *  drawn as plain text beside a tail that already has those lines. */
+export function watchEndLine(row: WatchRow): string {
   const line = row.last_line ? `: ${codeSpan(row.last_line)}` : "";
-  return `${name} ${what}${line}`;
+  return `${watchHeadline(row)}${line}`;
 }
 
 /** The `tool_uses` row's name and input for a watch. The app's arg line
@@ -413,6 +624,7 @@ export function watchToolUseInput(row: WatchRow): { name: string; input: Record<
       watch: row.id,
       ...(row.label ? { label: row.label } : {}),
       ...(row.until_re ? { until: row.until_re } : {}),
+      ...(row.fail_re ? { fail: row.fail_re } : {}),
       timeout_ms: row.timeout_ms,
       ...(row.log_path ? { log: row.log_path } : {}),
       ...(row.armed_by !== row.narrative_id ? { armed_by: row.armed_by } : {}),
@@ -421,8 +633,8 @@ export function watchToolUseInput(row: WatchRow): { name: string; input: Record<
 }
 
 /** The status a watch's row ends in. A watch that ran and was stopped on
- *  purpose did not fail; one whose command failed, ran out of time, or
- *  never started did. */
+ *  purpose did not fail; one whose command failed, matched `--fail`, ran
+ *  out of time, or never started did. */
 export function watchToolUseStatus(row: WatchRow): "pending" | "completed" | "failed" {
   if (row.ended_at === null) return "pending";
   switch (row.end_kind) {

@@ -11,7 +11,8 @@
  *
  * So there is one rule, and both halves of the system have to agree on it:
  * the app renders image payloads inline, plays video payloads in a native
- * `<video>`, and hands everything else over as a file; the daemon serves
+ * `<video>` and audio payloads on the jukebox, and hands everything else
+ * over as a file; the daemon serves
  * everything else with `Content-Disposition: attachment` so a payload URL
  * that reaches a browser some other way still cannot become a page.
  *
@@ -19,7 +20,9 @@
  * image table has another reader that must not see them: the HTML export
  * embeds each image as a data URI, which for a video would be megabytes in
  * the file. To the export a video is still a file. (The lightbox steps
- * through both, `src/shared/lightbox-gallery.ts`.)
+ * through both, `src/shared/lightbox-gallery.ts`.) Audio is a third table
+ * for the same reason, and because the Files view plays the same formats
+ * from a fold, so it is the one list of what brane plays as audio.
  */
 
 /** The extensions the app renders inline, with the type each is served and
@@ -55,6 +58,25 @@ export const VIDEO_PAYLOAD_MIME: Record<string, string> = {
   ".webm": "video/webm",
 };
 
+/** The extensions brane plays as audio, with the type each is served as:
+ *  a payload in the chat's card and a fold file in the Files view's, both
+ *  on the jukebox (`expo/lib/jukebox.ts`). As with video, whether a given
+ *  file plays is the browser's business (`.flac` and `.opus` in older
+ *  Safari, `.aiff` outside it); a file that won't shows the card's error
+ *  line, and the chat keeps a download link beside it. */
+export const AUDIO_PAYLOAD_MIME: Record<string, string> = {
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".wav": "audio/wav",
+  ".aif": "audio/aiff",
+  ".aiff": "audio/aiff",
+};
+
 /** The lowercased extension of a path, `""` when it has none. Hand-rolled
  *  because this module is shared with the app, where `node:path` is not. */
 export function payloadExtname(path: string): string {
@@ -77,6 +99,12 @@ export function isVideoPayload(path: string): boolean {
   return payloadExtname(path) in VIDEO_PAYLOAD_MIME;
 }
 
+/** Whether this payload (or fold file) plays on the jukebox rather than
+ *  downloading. Like a video, still a file to the export. */
+export function isAudioPayload(path: string): boolean {
+  return payloadExtname(path) in AUDIO_PAYLOAD_MIME;
+}
+
 /** Whether a payload *URL* is a video: by its path, never the `?token=` or
  *  fragment after it, which could hold a dot of their own. */
 export function isVideoPayloadUrl(url: string): boolean {
@@ -84,9 +112,11 @@ export function isVideoPayloadUrl(url: string): boolean {
 }
 
 /** Whether the daemon may serve this payload without
- *  `Content-Disposition: attachment`: an image or a video. */
+ *  `Content-Disposition: attachment`: an image, a video or audio. An
+ *  `<audio>` load ignores the header anyway; leaving it off keeps the rule
+ *  one sentence, "what the app plays or shows is served inline". */
 export function servesPayloadInline(path: string): boolean {
-  return isInlinePayload(path) || isVideoPayload(path);
+  return isInlinePayload(path) || isVideoPayload(path) || isAudioPayload(path);
 }
 
 /** Control characters, which a header has no way to carry: a CR would end

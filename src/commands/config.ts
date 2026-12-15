@@ -201,9 +201,14 @@ export const configCommand = defineCommand({
       );
       console.log(`${key}=${value}`);
       if (key === "public_url") {
-        // meld reads it now; the daemon records the passkey host it implies
-        // at start (src/daemon/verification-rename.ts).
-        console.log("Run `brane daemon restart` so the daemon records the new host for passkeys.");
+        // meld reads it now; the daemon reads it at start, for the passkey
+        // host it implies (src/daemon/verification-rename.ts), whether to
+        // leave the tailnet to the proxy, and whether to get a certificate
+        // of its own (docs/tailscale.md, "Behind a proxy").
+        console.log(
+          "Run `brane daemon restart`: the daemon reads public_url at start, for the passkey host, " +
+            "and to leave its port on the tailnet and its certificate to the proxy.",
+        );
         const tls = db.prepare("SELECT value FROM meta WHERE key = 'daemon_tls'").get() as { value: string } | undefined;
         const warning = ownCertWarning(tls?.value === "true");
         if (warning) console.error(warning);

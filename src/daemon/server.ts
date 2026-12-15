@@ -76,14 +76,14 @@ import { archiveRefusal } from "./archive-gate.js";
 import { DbTokenStore, bootstrapTokens, legacyTokenWarning, parseTokenHashes, liveAgentTokenId, mintAgentToken, recordLauncher, settleAgentLaunch, verifyAgentToken } from "../db/tokens.js";
 import { closeSocketsOf, forgetSelfRoute, listTokensRoute, socketOwners, retireTokens } from "./token-routes.js";
 import { getConfig, resolveAppHost } from "../commands/config.js";
-import { parsePublicUrl, relyingPartyFor } from "../public-url.js";
+import { ownCertWarning, parsePublicUrl, proxyHoldsTailnetPort, relyingPartyFor } from "../public-url.js";
 import { doSpawn, agentHistory, buildGooseExtensionArg, reestablishMcpConfigArgs, braneTmuxEnv, ensureHookConfig, resolveAgentCommand, LIVE_LOOP_PROMPT, codexReviveArgs, codexSupportsNoDaemon, kickoffPrompt } from "../commands/spawn.js";
 import { ensureSessionAffinityConfig } from "../session-affinity.js";
 import { revivedContent, restartedContent } from "../shared/narrative-format.js";
 import { parseRecolorSalt } from "../shared/speaker-color.js";
 import { parseSeqModeParam, parseSeqParam } from "../shared/export-selection.js";
 import { payloadResponse } from "./payload-serve.js";
-import { VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
+import { AUDIO_PAYLOAD_MIME, VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
 import { galleryPaths } from "../shared/lightbox-gallery.js";
 import { doRun, runHistory } from "../commands/run.js";
 import { runAbsorb, AbsorbInputError, type AbsorbEvent, type AbsorbRequest } from "../absorb/run.js";
@@ -98,8 +98,9 @@ import { disposeEmbeddingModel, embedText, preloadEmbeddingModel } from "../memo
 import { runIndex, hasUnindexedEvents, type IndexStats } from "../memory/index.js";
 import { parseDuration, timeSince } from "../commands/memory.js";
 import { getTlsCertPath, getTlsKeyPath } from "../commands/certify.js";
+import { inspectCert } from "../tls.js";
 import { getTailscaleIps, getTailscaleIpsAsync, getTailnetAsync, tailnetAnswer, type TailnetView } from "../tailscale.js";
-import { addressesToBind, nextProbeDelay, TAILSCALE_PROBE_MAX_MS } from "./tailscale-rebind.js";
+import { addressesToBind, firstProbeDelay, nextProbeDelay, tailnetBinder, TAILSCALE_PROBE_MAX_MS } from "./tailscale-rebind.js";
 import { archivedBraneIds, braneArchiveRefusal, setBraneArchived, visibleUnscopedClause } from "../db/branes.js";
 import { CertManager, type CertStatus } from "./cert-manager.js";
 import { KeepAwake } from "./keep-awake.js";
@@ -595,18 +596,9 @@ const MIME_TYPES: Record<string, string> = {
   ".pdf": "application/pdf",
   // Video the chat plays in place, from the table the app reads too.
   ...VIDEO_PAYLOAD_MIME,
-  // Audio the Files view plays in place. Keep in step with `isAudioPath` in
-  // expo/components/FilesView.tsx.
-  ".mp3": "audio/mpeg",
-  ".m4a": "audio/mp4",
-  ".aac": "audio/aac",
-  ".flac": "audio/flac",
-  ".ogg": "audio/ogg",
-  ".oga": "audio/ogg",
-  ".opus": "audio/ogg",
-  ".wav": "audio/wav",
-  ".aif": "audio/aiff",
-  ".aiff": "audio/aiff",
+  // Audio the chat and the Files view play on the jukebox, from the same
+  // shared table.
+  ...AUDIO_PAYLOAD_MIME,
 };
 
 const MAX_PAYLOAD_BASE64 = 50 * 1024 * 1024; // ~50MB base64 ≈ 37.5MB decoded
@@ -1021,7 +1013,20 @@ export async function startServer(config: DaemonConfig): Promise<void> {
   // the CLI's switch and warns about credentials enrolled for another
   // (src/daemon/verification-rename.ts). Called where the cert is read.
   let noteRpId: (() => void) | null = null;
+  // A daemon with `public_url` and no certificate is behind a proxy that holds
+  // the certificate (`tailscale serve`, docs/tailscale.md "Behind a proxy"),
+  // and must not get one of its own: with one it speaks only HTTPS, on
+  // loopback too, and serve's http://127.0.0.1 target answers every request
+  // with 502. Since Tailscale 1.106.5 a standard account's `tailscale status`
+  // answers again (a read-only LocalAPI token), so the host is no longer
+  // unknown there and this has to be said outright. A daemon that already has
+  // a usable cert keeps renewing it, as before, and is warned about below.
+  // Read once: changing public_url takes a restart.
+  const startPublicUrl = parsePublicUrl(getConfig("public_url", db));
+  const ownCertAtStart = inspectCert(getTlsCertPath());
+  const proxyHoldsCert = startPublicUrl !== null && !(ownCertAtStart && ownCertAtStart.notAfter.getTime() > Date.now());
   const certMgr = new CertManager({
+    ...(proxyHoldsCert ? { resolveHost: () => undefined } : {}),
     certPath: getTlsCertPath(),
     keyPath: getTlsKeyPath(),
     onReload: (cert, key) => {
@@ -1045,6 +1050,7 @@ export async function startServer(config: DaemonConfig): Promise<void> {
   });
   const tls = await certMgr.ensureCert();
   lastCertStatus = certMgr.getStatus();
+  if (tls && startPublicUrl) console.warn(`[tls] public_url is set, but: ${ownCertWarning(true)}`);
   if (tls) {
     console.log(
       `TLS active — serving over HTTPS (cert expires ${lastCertStatus.expiresAt?.toISOString() ?? "?"})`,
@@ -1053,6 +1059,8 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     console.warn(
       `TLS unavailable — ${lastCertStatus.lastErrorMessage}. Daemon will serve HTTP only.`,
     );
+  } else if (startPublicUrl) {
+    console.log(`TLS not active — the proxy at public_url ${startPublicUrl.origin} holds the certificate; serving HTTP.`);
   } else {
     console.log("TLS not active (no Tailscale detected) — serving HTTP only.");
   }
@@ -1186,16 +1194,18 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     }
   }
 
-  // Bind addresses.
+  // Bind addresses: the ones startup cannot do without.
   // With --bind: operator override, one address.
-  // Without: loopback (IPv4 + IPv6) plus any Tailscale IPs. Notably *not*
-  // the machine's LAN IP — a LAN IP only listens when --bind is explicit.
-  // This makes the daemon invisible to same-subnet port scans on hostile
-  // networks (coffee shop, hotel wifi): the kernel rejects LAN-destined
-  // SYNs at the socket layer, before any userspace filter runs.
-  const bindAddresses: string[] = config.bind
-    ? [config.bind]
-    : ["127.0.0.1", "::1", ...tsIps];
+  // Without: loopback (IPv4 + IPv6). The Tailscale IPs are bound after these,
+  // best-effort, by the same path the re-probe loop uses
+  // (`bindTailscaleAddress` below): a tailnet address someone else holds —
+  // `tailscale serve` in front of this daemon, say — must not take the
+  // daemon down with it. Notably *never* the machine's LAN IP — a LAN IP only
+  // listens when --bind is explicit. This makes the daemon invisible to
+  // same-subnet port scans on hostile networks (coffee shop, hotel wifi): the
+  // kernel rejects LAN-destined SYNs at the socket layer, before any
+  // userspace filter runs.
+  const bindAddresses: string[] = config.bind ? [config.bind] : ["127.0.0.1", "::1"];
   // Everything currently listened on; grows when the re-probe loop binds a
   // Tailscale address that appeared after startup.
   const boundAddresses = new Set<string>(bindAddresses);
@@ -1782,6 +1792,20 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     if (path === "/api/watches" && req.method === "GET") {
       sendAnswer(res, watches.list(auth.record));
       return;
+    }
+
+    // Route: GET /api/watches/:id — one watch and its log's path (brane watch log).
+    {
+      const m = path.match(/^\/api\/watches\/([^/]+)$/);
+      if (m && req.method === "GET") {
+        const id = parseWatchId(m[1]);
+        if (id === null) {
+          sendJson(res, 400, { error: "A watch id is a positive integer" });
+          return;
+        }
+        sendAnswer(res, watches.show(auth.record, id));
+        return;
+      }
     }
 
     // Route: POST /api/watches/:id/stop — brane watch stop <id>.
@@ -3845,6 +3869,28 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         console.log(`[tailscale] now listening on ${addr} (port ${actualPort})`);
         if (tls) await bindFallback(addr);
       };
+      // Behind a proxy on the daemon's own port (`tailscale serve --https=P
+      // http://127.0.0.1:P`), P on the tailnet is the proxy's: binding it is
+      // EADDRINUSE when serve is up, and locks serve out when the daemon gets
+      // there first. Loopback is all serve needs.
+      // A daemon with its own cert is not behind serve's http target (that
+      // would 502), so its public_url proves no proxy, and it binds as usual;
+      // a clash is then a warning from `bindTailnet`, not a lost tailnet.
+      const proxied = !tls && proxyHoldsTailnetPort(startPublicUrl, actualPort);
+      const bindTailnet = tailnetBinder({
+        bind: bindTailscaleAddress,
+        warn: (m) => console.warn(m),
+        port: () => actualPort,
+      });
+      let unboundAtStart: string[] = [];
+      if (proxied) {
+        console.log(
+          `[tailscale] public_url ${startPublicUrl!.origin} is on this daemon's port: the proxy holds it on the tailnet, ` +
+            `so this daemon listens on loopback only`,
+        );
+      } else {
+        unboundAtStart = await bindTailnet(addressesToBind(boundAddresses, tsIps));
+      }
       // `null` here means the first probe also uses the initial delay, so the
       // real sequence is 5, 5, 10, 20, 40, 60 s: one quick retry for a
       // Tailscale that is merely still launching before the backoff climbs.
@@ -3860,13 +3906,7 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         } catch {
           ips = [];
         }
-        for (const addr of addressesToBind(boundAddresses, ips)) {
-          try {
-            await bindTailscaleAddress(addr);
-          } catch (err) {
-            console.warn(`[tailscale] could not bind ${addr}: ${err}`);
-          }
-        }
+        if (!proxied) await bindTailnet(addressesToBind(boundAddresses, ips));
         // Fallback-only retries — see the `needFallback` comment for why this
         // is a separate pass and not part of `addressesToBind`.
         for (const addr of [...needFallback]) {
@@ -3875,7 +3915,7 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         if (ips.length > 0 && !everSeen) {
           everSeen = true;
           loggedBlind = false;
-          if (!tls) {
+          if (!tls && !startPublicUrl) {
             // The daemon came up with no usable cert (fresh install, or the
             // cert expired during the outage) and is HTTP-only for its whole
             // life — an http.Server cannot become HTTPS. Provision the cert
@@ -3899,7 +3939,7 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         if (shuttingDown) return;
         tailscaleProbeTimer = setTimeout(probe, probeDelay);
       };
-      tailscaleProbeTimer = setTimeout(probe, nextProbeDelay(null, tsIpSet.size > 0));
+      tailscaleProbeTimer = setTimeout(probe, firstProbeDelay(tsIpSet.size > 0, unboundAtStart.length));
     }
   })().catch((err) => {
     console.error("Failed to bind daemon listeners:", err);

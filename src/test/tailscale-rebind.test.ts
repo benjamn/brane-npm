@@ -2,7 +2,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   addressesToBind,
+  firstProbeDelay,
   nextProbeDelay,
+  tailnetBinder,
   TAILSCALE_PROBE_INITIAL_MS,
   TAILSCALE_PROBE_MAX_MS,
   TAILSCALE_PROBE_STEADY_MS,
@@ -93,5 +95,81 @@ describe("parseTailscaleIps", () => {
   it("keeps only string entries", () => {
     const out = JSON.stringify({ Self: { TailscaleIPs: ["100.64.1.1", 7, null, "fd7a::1"] } });
     assert.deepEqual(parseTailscaleIps(out), ["100.64.1.1", "fd7a::1"]);
+  });
+});
+
+describe("firstProbeDelay", () => {
+  it("follows the ordinary schedule when startup bound everything it saw, or saw nothing", () => {
+    assert.equal(firstProbeDelay(true, 0), TAILSCALE_PROBE_STEADY_MS);
+    assert.equal(firstProbeDelay(false, 0), TAILSCALE_PROBE_INITIAL_MS);
+  });
+
+  it("retries soon when startup saw an address it could not bind", () => {
+    assert.equal(firstProbeDelay(true, 1), TAILSCALE_PROBE_INITIAL_MS);
+  });
+});
+
+// The regression behind claude-8eup3v59:3: `tailscale serve` held the daemon's
+// port on the tailnet, and the EADDRINUSE killed startup.
+describe("tailnetBinder", () => {
+  const inUse = (addr: string) =>
+    Object.assign(new Error(`listen EADDRINUSE: address already in use ${addr}:49495`), { code: "EADDRINUSE" });
+
+  it("never throws, binds what it can, and reports what it could not", async () => {
+    const bound: string[] = [];
+    const warnings: string[] = [];
+    const bind = tailnetBinder({
+      bind: async (addr) => {
+        if (addr === "100.64.0.1") throw inUse(addr);
+        bound.push(addr);
+      },
+      warn: (m) => warnings.push(m),
+      port: () => 49495,
+    });
+    const failed = await bind(["100.64.0.1", "fd7a::1"]);
+    assert.deepEqual(failed, ["100.64.0.1"]);
+    assert.deepEqual(bound, ["fd7a::1"]);
+    assert.equal(warnings.length, 1);
+  });
+
+  it("names public_url when something else holds the address", async () => {
+    const warnings: string[] = [];
+    const bind = tailnetBinder({ bind: async (a) => { throw inUse(a); }, warn: (m) => warnings.push(m), port: () => 49495 });
+    await bind(["100.64.0.1"]);
+    assert.match(warnings[0], /100\.64\.0\.1 \(port 49495\)/);
+    assert.match(warnings[0], /tailscale serve/);
+    assert.match(warnings[0], /public_url/);
+  });
+
+  it("does not blame a proxy for other failures", async () => {
+    const warnings: string[] = [];
+    const bind = tailnetBinder({
+      bind: async () => { throw Object.assign(new Error("listen EADDRNOTAVAIL"), { code: "EADDRNOTAVAIL" }); },
+      warn: (m) => warnings.push(m),
+      port: () => 49495,
+    });
+    await bind(["100.64.0.1"]);
+    assert.doesNotMatch(warnings[0], /public_url/);
+  });
+
+  it("warns once per address and reason, not on every probe, and again after a success", async () => {
+    const warnings: string[] = [];
+    let fail: Error | null = inUse("100.64.0.1");
+    const bind = tailnetBinder({
+      bind: async () => { if (fail) throw fail; },
+      warn: (m) => warnings.push(m),
+      port: () => 49495,
+    });
+    await bind(["100.64.0.1"]);
+    await bind(["100.64.0.1"]);
+    assert.equal(warnings.length, 1);
+    fail = Object.assign(new Error("listen EADDRNOTAVAIL"), { code: "EADDRNOTAVAIL" });
+    await bind(["100.64.0.1"]);
+    assert.equal(warnings.length, 2, "a new reason is worth saying");
+    fail = null;
+    assert.deepEqual(await bind(["100.64.0.1"]), []);
+    fail = inUse("100.64.0.1");
+    await bind(["100.64.0.1"]);
+    assert.equal(warnings.length, 3, "a failure after a success is news again");
   });
 });

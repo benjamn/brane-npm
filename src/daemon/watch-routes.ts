@@ -32,9 +32,12 @@ import {
   readWatch,
   recentWatches,
   runningWatchBySecret,
+  quotedLines,
   runningWatches,
   setWatchEventSeq,
+  validateExcerpt,
   validateArm,
+  watchEndLine,
   watchEventText,
   watchSecretMatches,
   watchSource,
@@ -144,6 +147,7 @@ export class WatchHub {
       command: body.command,
       label: body.label,
       until: body.until,
+      fail: body.fail,
       timeoutMs: body.timeout_ms,
     });
     if ("error" in valid) return { status: 400, body: { error: valid.error } };
@@ -182,6 +186,7 @@ export class WatchHub {
       command: valid.command,
       label: valid.label,
       until: valid.until,
+      fail: valid.fail,
       timeoutMs: valid.timeoutMs,
       logDir: this.deps.logDir,
       maxRunning: this.deps.maxRunning(),
@@ -221,6 +226,19 @@ export class WatchHub {
     };
   }
 
+  /** `GET /api/watches/:id`: one watch, running or ended, as `list` shows
+   *  it, its log's path included (`brane watch log`). An agent sees the
+   *  watches `list` would show it; the shell sees any. */
+  show(caller: WatchCaller, id: number): RouteAnswer {
+    if (caller.kind === "device") return { status: 403, body: { error: WATCH_DEVICE_REFUSAL } };
+    const row = readWatch(this.db, id);
+    if (!row) return { status: 404, body: { error: `No watch ${id}` } };
+    if (caller.kind === "agent" && row.armed_by !== caller.ownerNid && row.narrative_id !== caller.ownerNid) {
+      return { status: 403, body: { error: "That watch neither was armed by nor lands in this narrative" } };
+    }
+    return { status: 200, body: { watch: watchSummary(row) } };
+  }
+
   /** `POST /api/watches/:id/stop`. */
   stop(caller: WatchCaller, id: number): RouteAnswer {
     if (caller.kind === "device") return { status: 403, body: { error: WATCH_DEVICE_REFUSAL } };
@@ -257,12 +275,15 @@ export class WatchHub {
     const kind = body.end;
     // `stopped` is the daemon's to write: it is who stopped it.
     if (typeof kind !== "string" || kind === "stopped" || !(WATCH_END_KINDS as readonly string[]).includes(kind)) {
-      return { status: 400, body: { error: "end must be one of exit, until, timeout, interrupted, error" } };
+      return { status: 400, body: { error: "end must be one of exit, until, fail, timeout, interrupted, error" } };
     }
+    // A failure verdict only a `--fail` the watch was armed with can give.
+    if (kind === "fail" && !row.fail_re) return { status: 400, body: { error: "end fail needs a watch armed with --fail" } };
     const exitCode = typeof body.exit_code === "number" && Number.isInteger(body.exit_code) ? body.exit_code : null;
     const signal = typeof body.signal === "string" ? body.signal.slice(0, 20) : null;
     const lastLine = typeof body.last_line === "string" && body.last_line !== "" ? body.last_line : null;
     const tail = typeof body.tail === "string" ? clipTail(body.tail) : undefined;
+    const excerpt = validateExcerpt(body.excerpt);
     // When the command ended, by the process's clock (this machine's): a
     // report that waited out a daemon restart still says how long the
     // command ran, not how long the daemon was away. Kept between arming
@@ -274,7 +295,7 @@ export class WatchHub {
         : now;
     let ended: WatchRow | null;
     try {
-      ended = this.finish(id, { kind: kind as WatchEndKind, exitCode, signal, lastLine, now: endedAt }, tail);
+      ended = this.finish(id, { kind: kind as WatchEndKind, exitCode, signal, lastLine, excerpt, now: endedAt }, tail);
     } catch (err) {
       // Nothing was written; a 5xx tells the process to report again.
       console.error(`[watch] ${id}: recording its end failed: ${err}`);
@@ -336,7 +357,7 @@ export class WatchHub {
       status,
       ...(tail !== null && tail !== undefined ? { output: tail } : {}),
       ...(row.ended_at !== null ? { durationMs: row.ended_at - row.armed_at } : {}),
-      ...(status === "failed" ? { error: watchEventText(row) } : {}),
+      ...(status === "failed" ? { error: watchEndLine(row) } : {}),
       source: "watch",
       startedAt: row.armed_at,
     });
@@ -354,6 +375,7 @@ export class WatchHub {
       if (!ended) return null;
       // The row first, so an agent woken by the event finds it final.
       const toolUse = this.recordRow(ended, tail);
+      const quoted = quotedLines(ended);
       const event = appendEvent(this.db, ended.narrative_id, "watch", {
         content: watchEventText(ended),
         source,
@@ -367,6 +389,10 @@ export class WatchHub {
             duration_ms: (ended.ended_at ?? ended.armed_at) - ended.armed_at,
             ...(ended.log_path ? { log: ended.log_path } : {}),
             armed_by: ended.armed_by,
+            // The quoted lines, for an agent that reads JSON rather than
+            // the markdown; `n` is the line in `brane watch log`.
+            ...(quoted ? { lines: quoted.first ? [quoted.first, ...quoted.last] : quoted.last } : {}),
+            ...(quoted?.logStoppedAt != null ? { log_stopped_at: quoted.logStoppedAt } : {}),
           },
         } as Record<string, unknown>,
       });
