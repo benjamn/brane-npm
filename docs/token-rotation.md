@@ -50,15 +50,16 @@ first start of a hashing daemon, `bootstrapTokens` adopts it as a device row
 `meta` (with `secure_delete` and a WAL checkpoint, so it does not linger in
 freed pages); and empties the file. A token whose
 hash is already known, live or revoked, is never adopted again, so a stale
-file or a stale `--token` cannot bring a revoked token back. Pinned by
+file cannot bring a revoked token back. Pinned by
 `src/test/token-bootstrap.test.ts`.
 
 **An adopted token is marked, and the daemon nags until it is gone.** Every
 row carries an `origin`: `minted` by this daemon, or `adopted` from a
-plaintext that existed before (the old shared token, or a `--token`).
+plaintext that existed before (the old shared token, or a `--token` an
+older daemon took; the flag is retired and `daemon start` refuses it).
 Adopted tokens may have been written down — older daemons printed theirs in
-`daemon.log` at every start, and a `--token` sits in argv and in whatever
-config passes it — so while one is live, the daemon warns at startup and
+`daemon.log` at every start, and a `--token` sat in argv and in whatever
+config passed it — so while one is live, the daemon warns at startup and
 `brane daemon status` says how to retire it: one rotation. The mark is a
 column, not the label, so renaming the device cannot silence it. The app
 warns on adopted *device* rows; an adopted agent row (a running session's
@@ -194,7 +195,9 @@ Cline's per-session files) meant no harness's plumbing had to change.
   from before agent tokens), whose socket is tagged with its narrative's
   agent token. The bridge then stops reconnecting and answers every tool
   call with "this session's brane token was revoked". The tmux session is
-  left alone.
+  left alone. A revive revokes the previous session's token and closes its
+  bridges with the same code, and their tools say a revive replaced them; see [Whose Session Is
+  Over](mcp.md#whose-session-is-over).
 - **In the list and the cascade.** Agent rows show as "Agent claude-…",
   "started by" the device or CLI that launched them (`recordLauncher` sets
   `minted_by`), and revoking a device offers its agents' tokens too.
@@ -289,9 +292,25 @@ is not `0700` and the daemon's own, the shell CLI and a new external MCP
 client cannot reach the daemon. The daemon logs why (`[socket]`), every CLI
 command says so, and `brane doctor` fails its daemon check with the reason.
 Agents and signed-in devices hold tokens and are unaffected. On such a
-machine the first device comes from `--token` or `BRANE_DEVICE_TOKEN_SHA256`
-at daemon start. Writing the file there instead would bring back the
-copyable token on exactly the machines least looked at.
+machine the first device comes from `BRANE_DEVICE_TOKEN_SHA256` at daemon
+start, which carries only the token's hash: mint a token, keep it for the
+device, and start the daemon with its SHA-256,
+
+```sh
+token=$(node -e 'console.log(crypto.randomUUID())')
+BRANE_DEVICE_TOKEN_SHA256=$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1) brane daemon start
+```
+
+then, within ten minutes, open on the device the link `brane meld` would
+have printed, with `$token` in its fragment (`meldLink`,
+`src/commands/meld.ts`): `https://<app domain>/#host=<daemon host:port>&token=$token`
+over TLS, `http://<daemon host:port>/#token=$token` without. The row is
+`minted`, so it lapses unused after `UNUSED_TOKEN_LAPSE_MS` like any QR,
+and a hash once seen is never adopted again: a late start means a new
+token, not a restart. (`brane daemon start --token` once did this with the
+plaintext in argv and no lapse; it is retired, and refused.) Writing the
+file there instead would bring back the copyable token on exactly the
+machines least looked at.
 
 Pinned by `src/test/token-bootstrap.test.ts` ("retiring the local token")
 and `src/test/socket-account.test.ts`.

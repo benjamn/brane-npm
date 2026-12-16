@@ -44,9 +44,10 @@ lands in that agent's narrative and wakes it.
 
 ```
 brane watch [--label <text>] [--until <regex>] [--fail <regex>]
-            [--timeout <duration>] [--into <nid>] -- <command…>
+            [--timeout <duration>] [--into <nid>] [--ongoing] -- <command…>
 brane watch list
 brane watch stop <watch-id>
+brane watch resume <watch-id>
 brane watch log <watch-id> [--grep <regex>]… [-i] [-C|-A|-B <n>] [--head <n> | --tail <n> | --all] [--raw]
 ```
 
@@ -56,7 +57,8 @@ something happens: `wait`, `kubectl wait`, `gh run watch`, `fswatch -1`,
 `expect`. The help text should say so, because the name invites the wrong
 reading.
 
-**It runs in the foreground; the harness detaches it.** The agent starts
+**It runs in the foreground; the harness detaches it** (an
+[ongoing](#ongoing-watches) one detaches itself). The agent starts
 it as a background job (`run_in_background` on Claude Code and crush,
 `nohup … &` anywhere else) and returns to `listen`. A watch therefore
 dies with its pane and shows up wherever the harness lists jobs. Its
@@ -85,7 +87,8 @@ the way the agent's own tool calls are, between messages.
 
 **A watch cannot spew.** Output rewrites one row's bounded tail; the full
 output goes to a file the row and the event cite. However chatty the
-command, the narrative gains exactly one event per watch and nothing
+command, the narrative gains exactly one event per watch
+([`--ongoing`](#ongoing-watches) trades that for a cap) and nothing
 needs cleaning up afterwards. This is what makes it safe for a watch to
 live in the agent's own narrative, which the operator had rejected for
 event dumps (claude-qxdxemfz:10).
@@ -123,6 +126,8 @@ a watch (the operator's call on labels, crush-aj7komzy:34).
   explicit value is allowed. A default protects every agent, where a rule
   protects the ones that remember it.
 - **`brane watch stop`**, by the agent that armed it or the operator.
+- **Lost:** the watch's process went away without reporting. See [Lost and
+  resumed](#lost-and-resumed).
 - **Interrupted:** the watch's own process is told to stop (the harness
   kills the background job, ^C, a hangup when its pane closes). It stops
   the command and reports, so a pane closed in the ordinary way still
@@ -155,6 +160,85 @@ brane watch --label deploy -- sh -c 'until <fetch> -sf https://example.test/heal
 `curl` at the tool layer). The crush twin said it would not have written
 this unprompted (crush-aj7komzy:10), which is why the recipes belong in
 the protocol rule itself and not only here.
+
+## Ongoing watches
+
+A one-shot watch fits a build. A pull request is a series of events over
+days, and whatever happens between one watch ending and the next being
+armed is missed. `--ongoing` (claude-b6tlke46:3 to :14) keeps one watch
+armed throughout: **each new line of stdout wakes the agent, and the watch
+runs on.** `--until`, `--fail`, the timeout, a stop and the command's own
+exit still end it, with the same end event.
+
+- **A line that repeats the one before it is no news.** That makes any
+  status a watch: a loop that prints the state every minute wakes the agent
+  only when it changes. The PR recipe in /LIVE_loop is such a loop, so there
+  is no `brane watch pr` and no GitHub knowledge in brane. Filtering stays
+  the shell's job.
+- **Only stdout wakes.** A `gh` network error goes to the log and the row.
+- **Lines close together are one event:** sent after 2 s of quiet, or 15 s
+  after the first if output never pauses, quoting the last 10 and counting
+  the rest.
+- **A cap, in place of "one event per watch".** Each wake re-reads the
+  agent's whole context, so more than `watch.max_wakes_per_hour` (20) within
+  an hour mutes the watch: one event says so, the output goes on to the log,
+  and the end still wakes. The count is of the watch's events in the log, so
+  a daemon restart doesn't reset it. A muted watch stays muted.
+- **A failure quotes errors since the last wake**, not the first one in a
+  week of output.
+
+**It detaches itself, and so outlives its agent.** Collecting costs no
+model tokens; only waking does. So the watch goes on writing to the
+agent's narrative after its pane, its tmux server and the agent are gone,
+and the agent reads the backlog in one turn when it comes back (the
+operator's idea, claude-b6tlke46:12). `brane watch --ongoing` arms the
+watch, starts a copy of itself in a new session, hands it the watch's
+secret on stdin (never in its argv), and returns at once, so it needs no
+background job. The timeout defaults to the maximum, 7 days. It is never
+invisible: `list`, `whoami` and its row show it, and `stop` ends it.
+
+**Each wake has a batch number,** kept across retries, and the daemon
+ignores one it has already written, so a report whose answer was lost in a
+daemon restart is neither dropped nor doubled. Output that arrives while a
+batch is unanswered waits for the next. What is still unsent at the end
+travels with the end's report and is written in the same transaction,
+before it. The route is `POST /api/watches/:id/wake`, with the watch's own
+secret, like `output`.
+
+## Lost and resumed
+
+With a one-hour timeout, a watch whose process died without reporting
+(`kill -9`, a crash, a reboot) stranded its agent for an hour at most.
+With a week, `whoami` would show a dead watch as running for days.
+
+**`lost`.** The process holds a request open for as long as it runs (the
+stop line). When that drops and is not dialled again within 60 s, the
+daemon ends the watch as `lost`, as of when it dropped. The same clock
+starts for every running watch when the daemon starts, which is how a
+reboot is noticed. A process that is alive re-dials within seconds. If the
+timer fires long after it was due, the machine was asleep, and the process
+gets the whole grace again. This applies to every watch, ongoing or not.
+
+**The daemon lets go of held lines when it shuts down**, answering 503, on
+which the process dials again. It used not to: an in-place restart left
+every watch attached to the old daemon, which could not exit while the
+request was open, so `brane daemon stop` waited 10 s and killed it, and the
+new daemon would have called a healthy watch lost. Found in the sandbox.
+
+**`brane watch resume <id>`** arms a new watch with an ended one's command,
+directory and options. An ongoing one also inherits the line the old one
+last woke on, so it wakes at once if the output has changed since and
+stays quiet if it has not. That catch-up works for a command that prints
+state; a `tail -n0 -f` cannot replay what was written meanwhile. It is a
+new row (`resumed_from`), so every watch still ends once. A watch is
+resumed once; its successor is the one to resume after that. It belongs to
+the agent that armed it, whoever resumes it, and runs with the resumer's
+environment. `whoami` lists watches that were lost or interrupted and not
+resumed as `watches_resumable`.
+
+**Nothing resumes by itself after a reboot.** The daemon would be running
+agents' commands unattended, with this account's standing, which is what
+keeping `/api/run` closed to agents avoids. Left as a decision of its own.
 
 ## What a failure quotes
 
@@ -258,7 +342,7 @@ running watch as well as an ended one.
   watch's own process, on this machine, so reading it is the CLI's work,
   not the daemon's.
 
-`list`, `stop` and `log` are subcommands, so a program of one of those
+`list`, `stop`, `resume` and `log` are subcommands, so a program of one of those
 names (macOS's `log stream`, say) is watched after `--`.
 
 ## Waking
@@ -306,7 +390,8 @@ agent with untrusted text no model had read. An agent that wants a peer
 to know narrates or mentions after its own watch wakes it.
 
 **No presence prompt.** It would gate a weaker act than ones that are
-free (the shell sends a `human_signal` into any narrative unprompted), and
+free (any process running as this account can type into any agent's
+pane with `tmux send-keys`), and
 it would stall the main use, an agent arming a watch while the operator is
 away ([Presence Check](presence.md)).
 
@@ -375,15 +460,15 @@ runs, and re-dials it if the daemon restarts. A stop ends the watch in
 the daemon at once (its event is written then, by whoever stopped it)
 and answers the hold; the process then kills its command's process group.
 The daemon never sends a signal to a pid, which might by then belong to
-an unrelated process. The held request is also where a later `lost`
-would come from.
+an unrelated process. The held request is also how the daemon
+notices that a process is gone ([Lost and resumed](#lost-and-resumed)).
 
 **The daemon keeps every running watch's deadline.** If the watch's
 process dies without reporting (a `kill -9`, a crash), the daemon ends
 the watch 30 seconds past its deadline as a timeout and says its process
 had stopped reporting. Deadlines are re-armed when the daemon starts, and
-one that passed while it was down ends at once. So "stranded until the
-timeout" holds as decision 6 says, and no longer.
+one that passed while it was down ends at once. It is the backstop
+to `lost`, which notices first.
 
 **A guardian per watch, so the command never outlives its process.** The
 command runs in its own process group, so that a stop takes a whole
@@ -455,17 +540,12 @@ event is pinned in `src/test/watch.test.ts`.
 
 Kept out of v1 until someone has used the one-shot form:
 
-- **Wake-worthy lines.** `--on <regex>`: a matching line writes an event
-  without ending the watch. This is the only stream feature that needs
-  one, since ordinary output already lands in the row, and it brings a
-  cap on events per watch with it.
-- **`lost`.** The producer holds its connection open and the daemon ends
-  the watch as `lost` when it drops, so a killed pane is noticed in
-  seconds, not at the timeout. Deferred because laptop sleep and tunnels
-  drop connections that come back, and a false `lost` is a wasted wake.
-  Until then a killed pane strands its agent until the timeout.
-- **Self-detaching**, so no harness recipe is needed. Deferred because a
-  detached producer outlives its pane and is invisible in a terminal.
+- **Wake-worthy lines**, **`lost`** and **self-detaching** were on this
+  list; see [Ongoing watches](#ongoing-watches) and [Lost and
+  resumed](#lost-and-resumed). A one-shot watch still runs in the
+  foreground.
+- **Resuming watches when the daemon starts**, so collecting survives a
+  reboot with nobody there.
 - **Twins** inheriting a predecessor's running watches, and whether a
   watch that ends for a dead agent should revive it.
 - **Source-owned narratives.** A valve, or a subscription the daemon
@@ -493,8 +573,8 @@ and built as written on the operator's request (claude-2eub4t4n:2):
    accepted the cut on condition the per-harness recipe is in the rule.
 5. **The rule turns on "is there an event", not on duration**, and admits
    the no-event pause.
-6. **No `lost` in v1.** The cost is that a killed pane strands its agent
-   for up to the one-hour timeout.
+6. **No `lost` in v1.** The cost was that a killed pane stranded its agent
+   for up to the one-hour timeout. Built since, with `--ongoing`.
 7. **A credential per watch**, which is what lets a watch survive its
    agent's revive. Built as a secret in `watches` rather than a token
    kind ([As built](#as-built)).

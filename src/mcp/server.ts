@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import { connect as netConnect } from "node:net";
+import { SESSION_ENDED_REASON, SESSION_REPLACED_REASON } from "../shared/token-rotation.js";
 
 interface McpRequest {
   jsonrpc: "2.0";
@@ -674,6 +675,16 @@ export function startMcpBridge(resolveUrl: DaemonUrlResolver, options: McpBridge
   const REVOKED_TEXT =
     "Error: this session's brane token was revoked, so its tools no longer work. " +
     "Ask the operator to revive the session if it should continue.";
+  // The same close, for a bridge that outlived its agent's tmux session.
+  const CLOSE_TEXT: Record<string, string> = {
+    [SESSION_ENDED_REASON]:
+      "Error: the tmux session of the brane agent this process was started by has ended, so its brane tools no longer work. " +
+      "Ask the operator to revive the agent if it should continue.",
+    [SESSION_REPLACED_REASON]:
+      "Error: the brane agent this process was started by has been revived in a new session, which replaces this one, " +
+      "so the brane tools here no longer work. Nothing needs reviving.",
+  };
+  let revokedText = REVOKED_TEXT;
 
   // Pending tool calls: daemon callId → MCP request id
   const pendingCalls = new Map<string, number | string>();
@@ -815,19 +826,23 @@ export function startMcpBridge(resolveUrl: DaemonUrlResolver, options: McpBridge
       // close event will fire next, triggering reconnection
     });
 
-    ws.on("close", (code) => {
+    ws.on("close", (code, reason) => {
       wsReady = false;
       ws = null;
       // 4401: the daemon closed this socket because its token was revoked.
-      if (code === 4401) revoked = true;
+      // Or because that agent's session is over (bridge-liveness.ts).
+      if (code === 4401) {
+        revoked = true;
+        revokedText = CLOSE_TEXT[String(reason)] ?? REVOKED_TEXT;
+      }
       if (stdinClosed && pendingCalls.size === 0) {
         process.exit(0);
       }
       failPendingCalls();
       if (revoked) {
-        process.stderr.write("MCP bridge: this session's token was revoked; not reconnecting\n");
+        process.stderr.write(`MCP bridge: ${String(reason) || "this session's token was revoked"}; not reconnecting\n`);
         for (const [callId, mcpId] of pendingCalls) {
-          respond(mcpId, { content: [{ type: "text", text: REVOKED_TEXT }], isError: true });
+          respond(mcpId, { content: [{ type: "text", text: revokedText }], isError: true });
           pendingCalls.delete(callId);
           pendingNarrates.delete(callId);
           patientCalls.delete(callId);
@@ -1086,7 +1101,7 @@ export function startMcpBridge(resolveUrl: DaemonUrlResolver, options: McpBridge
       const args = params.arguments ?? {};
 
       if (revoked || refused) {
-        respond(request.id, { content: [{ type: "text", text: revoked ? REVOKED_TEXT : REFUSED_TEXT }], isError: true });
+        respond(request.id, { content: [{ type: "text", text: revoked ? revokedText : REFUSED_TEXT }], isError: true });
         return;
       }
       // With no daemon running, a call that cannot wait is answered now, with

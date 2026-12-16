@@ -123,6 +123,7 @@ export const FREE_ROUTES: readonly string[] = [
   "POST /api/watches",
   "POST /api/watches/:id/stop",
   "POST /api/watches/:id/output",
+  "POST /api/watches/:id/wake",
   "POST /api/watches/:id/finish",
   "GET /api/watches/:id/hold",
   // Verification's own routes, and a device's cancel of a presence prompt.

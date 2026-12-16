@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProtocolNamespace } from "@shared/protocol-names";
+import type { CatalogEntry } from "@shared/protocol-suggest";
 import { listProtocols, type ConnectionParams } from "@/lib/api";
 
 /** What a screen needs to link and open `/commands`: every name that resolves
@@ -8,6 +9,9 @@ import { listProtocols, type ConnectionParams } from "@/lib/api";
 export interface ProtocolView {
   commands: Set<string>;
   layers: Record<string, ProtocolNamespace[]>;
+  /** Every protocol in force, with its namespaces and description: what the
+   *  composer's `/` typeahead filters on each keystroke, with no request. */
+  catalog: CatalogEntry[];
   /** False until this view's own fetch has answered. A screen falls back to
    *  the connection-wide view meanwhile (and for good, if the fetch fails),
    *  so its links never start dark. */
@@ -29,7 +33,7 @@ export interface PendingProtocol {
   changed: boolean;
 }
 
-export const EMPTY_PROTOCOL_VIEW: ProtocolView = { commands: new Set(), layers: {}, loaded: false, pending: [], refresh: () => {} };
+export const EMPTY_PROTOCOL_VIEW: ProtocolView = { commands: new Set(), layers: {}, catalog: [], loaded: false, pending: [], refresh: () => {} };
 
 /** The protocol library as narrative `nid` sees it (its fold's, then the
  *  operator's, then brane's), or without `nid` the operator's and brane's.
@@ -63,7 +67,13 @@ export function useProtocolView(conn: ConnectionParams | null, nid?: string): Pr
             sha256: i.pending!.sha256,
             changed: i.pending!.changed,
           }));
-        setView({ commands: new Set(commands), layers, loaded: true, pending, refresh });
+        const catalog: CatalogEntry[] = protocols.map((p) => ({
+          name: p.name,
+          description: p.description,
+          from: p.from,
+          layers: p.layers?.map((l) => ({ from: l.from })),
+        }));
+        setView({ commands: new Set(commands), layers, catalog, loaded: true, pending, refresh });
       })
       .catch(() => {});
     return () => { cancelled = true; };

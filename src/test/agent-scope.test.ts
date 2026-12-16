@@ -220,6 +220,7 @@ const CLOSED_TO_AGENTS = new Set([
   "POST /api/hooks/tool-use",
   // Before authentication too, with the watch's own secret (docs/watch.md).
   "POST /api/watches/:/output",
+  "POST /api/watches/:/wake",
   "POST /api/watches/:/finish",
   "GET /api/watches/:/hold",
   // Before authentication too: the ceremony page's routes, which take an

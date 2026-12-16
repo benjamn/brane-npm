@@ -7,7 +7,7 @@ node dist/cli.js daemon start        # Background (detached)
 node dist/cli.js daemon start --foreground
 node dist/cli.js daemon restart      # In place: same port, same provenance
 node dist/cli.js daemon stop         # Waits for it to exit; stays stopped until `start`
-node dist/cli.js daemon status       # pid, port, socket, and where it and the tmux server came from
+node dist/cli.js daemon status       # pid, port, socket, its version and install, and where it and the tmux server came from
 node dist/cli.js daemon logs -f      # Tail logs
 ```
 
@@ -94,12 +94,36 @@ that has to be the operator, from a terminal of their choosing
   launching app on macOS), `TERM_PROGRAM`, and whether it started inside
   tmux, over ssh or under VS Code, the real path of the script it runs
   (`script`, which `restart` compares with its own to say when they
-  differ), plus `handoff_from` after an in-place restart. `brane daemon status` prints it beside the tmux server's, read
+  differ), plus `handoff_from` after an in-place restart, and `version`,
+  the full version its `package.json` named at startup
+  (`src/package-version.ts`).
+  `brane daemon status` prints it beside the tmux server's, read
   from `tmux show-environment -g`. Agents start in that server, which the
   daemon started only if none was running. When the two disagree about the
   app, VS Code or ssh, `status` says so and `brane doctor` warns: agents
   get the server's permissions, not the daemon's, until it exits with its
   last session.
+- **The version is reported, as named at startup.** `meta.daemon_version` is only
+  major.minor, the compatibility key `warnIfVersionMismatch()` compares,
+  so it cannot say which release a daemon runs. The daemon reads its full
+  `package.json` version once at startup, from the install it was invoked
+  from, and records it as `daemon_origin.version`, never reading it off
+  the disk again for the running daemon: after an `npm i -g`,
+  `package.json` names the new version while the process still runs the
+  old one. It is the release the install claims to be, not proof of the
+  code it runs: patch-package, a hand edit in `node_modules` or a fork
+  that never bumped its version leave the number as it was, and proving
+  it would mean hashing the install against the published tarball. `brane
+  daemon status` prints it as `version: 0.3.23`, reads the script's
+  install again, and adds `on disk now: 0.3.24; brane daemon restart to
+  run it` when that has moved since. Under it, `install:` names that
+  install, the package root of the script the daemon recorded
+  (`daemon_origin.script`, the directory `whoami` calls `install_dir`),
+  never the install of the CLI running `status`, so a checkout and a
+  global npm install tell apart at a glance. `GET /api/status` reports it as
+  `version`. No git commit is read: a checkout between releases reports
+  the version its `package.json` names (`src/package-version.ts`,
+  `src/test/package-version.test.ts`).
 
 ## HTTP API Endpoints
 
@@ -115,14 +139,14 @@ until someone lists it. An agent also may not revive or prompt a
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/api/status` | Daemon status (brane_id, hostname, username, pid, port, uptime_ms, `tls: { state, expires_at, ... }`, `app_domain`: the shared app's host, where a daemon's own bundle hops out to on Isolate — see [View URLs](view-urls.md); `verification: { mode, window_minutes, fresh, rp_id, rp_mismatch, usable_credentials }`, the posture, the host credentials must be enrolled for, any other host live credentials were enrolled for (a rename orphans them) and how many are enrolled for the served host (null while it is unknown), plus `verified_until` for a device token — see [Operator Verification](passkeys.md); `wake: { kind: "url", url, machine?, region? } \| { kind: "none", reason }`, how a sleeping host is woken (a Fly machine's `https://<app>.fly.dev/wake`, with its `FLY_MACHINE_ID` to check a wake's answer against and its `FLY_REGION` for the switcher to show; else none with the reason to show); `sleep: { idle_minutes, last_client_disconnect, sessions, sleeps_in_ms }`, the idle rule's inputs (`idle_minutes` null when off, `last_client_disconnect` null while a client is connected, `sessions` the narratives with a tmux session now) and `sleeps_in_ms`, what its countdown has left as of this answer, null unless it is running ([Sleep and Wake](sleep.md)); `awaiting: string[]`, the narratives parked awaiting direction right now, the undead, which the switcher shows as glows on the daemon's row and counts beside its sleep posture — see [Sleep and Wake](sleep.md)) |
+| `GET` | `/api/status` | Daemon status (brane_id, hostname, username, pid, port, `version` (the full version its `package.json` named at startup: what the install claims to be, not proof of the code), uptime_ms, `tls: { state, expires_at, ... }`, `app_domain`: the shared app's host, where a daemon's own bundle hops out to on Isolate — see [View URLs](view-urls.md); `verification: { mode, window_minutes, fresh, rp_id, rp_mismatch, usable_credentials }`, the posture, the host credentials must be enrolled for, any other host live credentials were enrolled for (a rename orphans them) and how many are enrolled for the served host (null while it is unknown), plus `verified_until` for a device token — see [Operator Verification](passkeys.md); `wake: { kind: "url", url, machine?, region? } \| { kind: "none", reason }`, how a sleeping host is woken (a Fly machine's `https://<app>.fly.dev/wake`, with its `FLY_MACHINE_ID` to check a wake's answer against and its `FLY_REGION` for the switcher to show; else none with the reason to show); `sleep: { idle_minutes, last_client_disconnect, sessions, sleeps_in_ms }`, the idle rule's inputs (`idle_minutes` null when off, `last_client_disconnect` null while a client is connected, `sessions` the narratives with a tmux session now) and `sleeps_in_ms`, what its countdown has left as of this answer, null unless it is running ([Sleep and Wake](sleep.md)); `awaiting: string[]`, the narratives parked awaiting direction right now, the undead, which the switcher shows as glows on the daemon's row and counts beside its sleep posture — see [Sleep and Wake](sleep.md)) |
 | `GET` | `/api/tailnet?hosts=a,b` | What this machine's Tailscale says, read from `tailscale status` and so without a packet to any peer: `{ available, state, health: string[], peers: [{ host, ips, online, last_seen, direct, relay, last_handshake }], client }`. `peers` holds only the hosts asked for (at most 32) that are peers of this machine, so the route answers a question and does not list the tailnet; `client` is the peer the request came from, the daemon's view of the path to the device asking, or null behind userspace tailscaled where connections arrive from loopback. `available: false` when Tailscale did not answer. A free read for a device, closed to agents. The switcher asks the connected daemon this before dialing any other — see [Sleep and Wake](sleep.md#two-addresses) |
 | `GET` | `/api/narratives?archived=1&brane_ids=` | List narratives (excludes archived by default). Without `brane_ids`, an archived brane's ended narratives are left out too |
 | `GET` | `/api/narratives/recent?since=&search=&status=&fold=&limit=&archived=1&brane_ids=` | Recently active narratives — the browse half of the `narrative_info` MCP tool; every brane unless `brane_ids` scopes it |
 | `PATCH` | `/api/narratives/:id/archive` | Archive/unarchive a narrative; archiving a running one is a 409 (`src/daemon/archive-gate.ts`) |
 | `GET` | `/api/narratives/:id/events?after=N&before=S&tail=T` | Fetch events with cursor-based query |
 | `GET` | `/api/narratives/:id/media` | Every image and video payload path in the narrative, in chat order: the lightbox's gallery, past the pages the chat has loaded. Paths only, read from the payload column. Closed to agents |
-| `POST` | `/api/narratives/:id/signal` | Send operator signal (supports payloads). `source` is stamped from the token (`web` for a device, `local` for this account); a `source` in the body is ignored, and an agent's token is refused (`src/daemon/signal-source.ts`) |
+| `POST` | `/api/narratives/:id/signal` | Send operator signal (supports payloads). `source` is stamped from the token (`web` for a device); a `source` in the body is ignored, and an agent's token and this account's tokenless shell are both refused (`src/daemon/signal-source.ts`) |
 | `GET` | `/api/narratives/:id/export?format=html[&palette=N][&seqs=A,B,C][&seqs_mode=except]` | Conversation as a standalone HTML document; `palette` is the device's 🎨 Recolor salt, so foreign speakers wear the hues the operator sees, `seqs` is the chat's message selection, and `seqs_mode=except` exports its complement — see [Export Scope](export-scope.md) |
 | `GET` | `/api/payloads/:nid/:filename` | Serve stored payload files (immutable, cached, `Range` for media seeking; images and videos inline, the rest as attachments — `src/daemon/payload-serve.ts`) |
 | `GET` | `/api/branes?archived=1` | List branes with narrative counts, home flag, `archived` flag, and `cost: [{ unit, amount, metered }]` — per-unit running totals over every narrative, archived included. Archived branes are left out unless `archived=1` — see [Multi-Brane](multi-brane.md#archived-branes) |

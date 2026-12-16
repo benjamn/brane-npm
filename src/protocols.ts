@@ -250,9 +250,20 @@ export function stripFrontmatter(text: string): string {
   return front ? text.slice(front[0].length).replace(/^(?:[ \t]*\r?\n)+/, "") : text;
 }
 
-/** What `list_protocols` shows beside a protocol: its frontmatter
- *  `description:` if it has one (as wiki pages do), else its first prose line
- *  after any frontmatter. */
+/** Where a description's first sentence ends: `.`, `!` or `?`, any closing
+ *  quote, bracket or emphasis, then a space and what starts a sentence. A
+ *  lowercase word after the stop ("e.g. a fold") keeps the sentence going, and
+ *  a stop inside a word ("Fly.io") is not followed by a space at all. One
+ *  pass, no nested quantifiers: linear. */
+const SENTENCE_END_RE = /[.!?]["')\]*_]*(?=\s+[A-Z`*_[("])/;
+
+/** What `list_protocols` (and so `/help`, and the app's `/` chips' tooltips)
+ *  shows beside a protocol: its frontmatter `description:` if it has one (as
+ *  wiki pages do), else the first sentence of its first prose paragraph after
+ *  any frontmatter. The paragraph's lines are joined first: a protocol's prose
+ *  is hard-wrapped, and taking the first *line* cut most descriptions off
+ *  mid-sentence ("License to stop listening: the operator says the work is
+ *  done, and the"). */
 export function describeProtocol(content: string, fallback: string): string {
   let body = content;
   const front = FRONTMATTER_RE.exec(content);
@@ -261,10 +272,17 @@ export function describeProtocol(content: string, fallback: string): string {
     if (desc) return desc[1].trim().replace(/^(["'])(.*)\1$/, "$2");
     body = content.slice(front[0].length);
   }
-  const line = body
-    .split("\n")
-    .find((l) => l.trim().length > 0 && !l.startsWith("#") && !l.startsWith("---"));
-  return line?.trim() ?? fallback;
+  const lines = body.split("\n");
+  const start = lines.findIndex((l) => l.trim().length > 0 && !l.startsWith("#") && !l.startsWith("---"));
+  if (start < 0) return fallback;
+  const paragraph: string[] = [];
+  for (const l of lines.slice(start)) {
+    if (l.trim().length === 0 || l.startsWith("#") || l.startsWith("---")) break;
+    paragraph.push(l.trim());
+  }
+  const text = paragraph.join(" ");
+  const end = SENTENCE_END_RE.exec(text);
+  return end ? text.slice(0, end.index + end[0].length) : text;
 }
 
 function readDescription(path: string, fallback: string): string {

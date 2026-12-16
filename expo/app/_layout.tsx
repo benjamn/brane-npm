@@ -42,6 +42,7 @@ import { installVerification, noteVerified, refreshStatus, requireVerification }
 import LockSheet from "@/components/LockSheet";
 import { useProtocolView } from "@/lib/protocols";
 import type { ProtocolNamespace } from "@shared/protocol-names";
+import type { CatalogEntry } from "@shared/protocol-suggest";
 import { noteAwaiting, probeReach, setReachRegistryListener, setTailnetHelper } from "@/lib/reach";
 import { parseWakeRecipe } from "@shared/sleep";
 
@@ -98,6 +99,9 @@ interface BraneContextValue {
   /** For each protocol name, the namespaces that have it, most local first:
    *  what `protocolReaderTarget` needs to open the file in force. */
   protocolLayers: Record<string, ProtocolNamespace[]>;
+  /** The same library as entries with their descriptions: the composer's `/`
+   *  typeahead until a narrative's own catalog has loaded. */
+  protocolCatalog: CatalogEntry[];
   /** Every narrative id the daemon knows, from the control channel's `state`
    *  frame. Sent unprompted on connect, covers archived narratives too, and
    *  rides the socket a screen already needs — so it is the cheapest and most
@@ -148,6 +152,7 @@ const BraneContext = createContext<BraneContextValue>({
   onToolUses: () => () => {},
   protocols: new Set<string>(),
   protocolLayers: {},
+  protocolCatalog: [],
   narrativeIds: new Set<string>(),
 });
 
@@ -732,6 +737,7 @@ export default function RootLayout() {
     onToolUses,
     protocols: protocolView.commands,
     protocolLayers: protocolView.layers,
+    protocolCatalog: protocolView.catalog,
     narrativeIds,
   }), [conn, connected, daemons, activeDaemon, activeBraneId, switchDaemon, switchBrane, handleAddDaemon, handleRemoveDaemon, handleArchiveDaemon, handleReconnectDaemon, handleLeaveActiveDaemon, handleForgetDaemon, handleRotateToken, subscribe, unsubscribe, subscribeActivity, unsubscribeActivity, onActivity, onHint, onStatus, onMeta, onToolUses, protocolView]);
 

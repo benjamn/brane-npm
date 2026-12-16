@@ -16,6 +16,7 @@ import { createServer as createNetServer, connect as netConnect, type AddressInf
 import { createTestDb } from "./helpers.js";
 import { accountDirTrust, markUnixConnection } from "../daemon/local-socket.js";
 import { authenticateRequest } from "../daemon/server.js";
+import { LOCAL_SIGNAL_REFUSAL, signalStanding } from "../daemon/signal-source.js";
 import { MemoryTokenStore, TokenRing, hashToken } from "../daemon/token-ring.js";
 import { bootstrapTokens, DbTokenStore } from "../db/tokens.js";
 import { daemonRequest, resolveCredential, type DaemonEndpoint } from "../daemon/client.js";
@@ -65,6 +66,14 @@ describe("authenticateRequest", { skip: unixOnly }, () => {
     assert.equal(result.ok && result.record.kind, "local");
     // Told it was let in, so a later refusal is reported again.
     assert.deepEqual(heard, [null]);
+  });
+
+  it("lets the shell in, but never as the operator's voice: its standing cannot send a human_signal", () => {
+    // Every agent runs as this account and can reach the socket without its
+    // own token, so what the socket grants, every agent has.
+    const result = authenticateRequest(ring(), null, request({ overSocket: true }), privateDir(), () => {});
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.ok && signalStanding(result.record), { refused: LOCAL_SIGNAL_REFUSAL });
   });
 
   it("treats an empty token as no token", () => {

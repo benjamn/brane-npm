@@ -15,7 +15,8 @@ import { DiagramView } from "@/components/DiagramView";
 import { NID_REF_PATTERN, narrativeIdLinks } from "@shared/markdown-nids";
 import { mentionLinks } from "@shared/markdown-mentions";
 import { listIsLoose, listItemRowMarginTop, listParagraphOverride } from "@shared/markdown-lists";
-import { protocolLinks } from "@shared/markdown-protocols";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { linkedProtocols, protocolLinks } from "@shared/markdown-protocols";
 import { MATH_BLOCK_CSS, prepareMathMarkdown, renderMathHtml } from "@shared/markdown-math";
 import { inAppLinkProps, narrativeHref } from "@/lib/routes";
 import { useMarkdownLinks } from "@/components/MarkdownLinks";
@@ -121,6 +122,21 @@ const gfmMdastExtensions = [
   gfmTaskListItemFromMarkdown(),
   mathFromMarkdown(),
 ];
+
+/** The `/commands` that `content` shows as links, parsed exactly as a chat
+ *  bubble parses it: the same math preparation, syntax extensions and
+ *  `protocolLinks` transform, read back off the tree (`linkedProtocols`).
+ *  The composer notes these when a signal is sent, to order its `/` strip.
+ *  Narrative-id and mention links are left out: they are opaque to
+ *  `protocolLinks` either way, and a `/name` never contains one. */
+export function protocolsLinkedIn(content: string, knownProtocols: Set<string>): string[] {
+  if (!content.includes("/") || knownProtocols.size === 0) return [];
+  const tree = fromMarkdown(prepareMathMarkdown(content), {
+    extensions: gfmSyntaxExtensions,
+    mdastExtensions: [...gfmMdastExtensions, protocolLinks(knownProtocols)],
+  });
+  return linkedProtocols(tree);
+}
 
 /** The type context KaTeX renders against.
  *

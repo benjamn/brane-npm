@@ -41,8 +41,8 @@ export type MentionRow = {
   src: string;
   /** The event within it. `src:seq` is the citable form. */
   seq: number;
-  /** Who wrote it: an author nid, or an operator signal's source ("web"
-   *  from the app, "local" from this machine's shell). */
+  /** Who wrote it: an author nid, or an operator signal's source ("web",
+   *  from the app; the only source a new signal can have). */
   author: string;
   time: number;
   /** Present only when the mention came from another brane. */

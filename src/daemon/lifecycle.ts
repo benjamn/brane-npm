@@ -162,6 +162,9 @@ export interface DaemonOrigin extends Origin {
   /** The real path of the script it runs (its checkout's `dist/cli.js`),
    *  which a restart keeps. */
   script?: string;
+  /** The full version its `package.json` named at startup: what its install
+   *  claims to be (src/package-version.ts), which it may since have moved past. */
+  version?: string;
 }
 
 export function recordOrigin(db: Database.Database, origin: DaemonOrigin): void {
@@ -243,9 +246,9 @@ export function tmuxServerOrigin(tmux: string): { pid: number; origin: Origin } 
 /** The arguments a daemon restarting in place gives its successor: its own
  *  script and subcommand, in the foreground, on `port`. Its own, never a
  *  caller's: the restart route is one request, and must not let whoever
- *  sends it choose what the daemon runs. `--token` is dropped (adopted once,
- *  and it would put a secret in `ps`), and so is any `--port`, which `port`
- *  replaces. Pure. */
+ *  sends it choose what the daemon runs. `--token` is dropped (retired,
+ *  and refused at start; a leftover one must not stop the successor), and
+ *  so is any `--port`, which `port` replaces. Pure. */
 export function successorArgs(execArgv: readonly string[], argv: readonly string[], port: string): string[] {
   const [, script, ...rest] = argv;
   const kept: string[] = [];

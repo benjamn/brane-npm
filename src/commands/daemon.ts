@@ -19,6 +19,7 @@ import {
   tmuxServerOrigin,
 } from "../daemon/lifecycle.js";
 import { resolveTmux } from "../tmux.js";
+import { describeInstall, describeRunningVersion, readPackageVersion, rootOfScript } from "../package-version.js";
 import { startServer } from "../daemon/server.js";
 import { legacyTokenWarning } from "../db/tokens.js";
 import { withoutAgentEnv } from "../agent-env.js";
@@ -172,6 +173,18 @@ function resolvePort(explicit: string | undefined, db: Database.Database): numbe
   return 0;
 }
 
+/** What `brane daemon start` says to a `--token`, which it no longer takes:
+ *  it added a device with no presence prompt, and put a secret in argv. */
+export const TOKEN_FLAG_RETIRED =
+  "`brane daemon start --token` is retired: it added a device with no presence check and put the token in argv. " +
+  "Sign a device in with `brane meld`; on a machine whose shell cannot reach daemon.sock, start the daemon with " +
+  "BRANE_DEVICE_TOKEN_SHA256 set to the token's SHA-256 (docs/token-rotation.md, \"No local token\")";
+
+/** The refusal for a `--token` among `rawArgs`, or null. Pure. */
+export function retiredTokenFlag(rawArgs: readonly string[]): string | null {
+  return rawArgs.some((a) => a === "--token" || a.startsWith("--token=")) ? TOKEN_FLAG_RETIRED : null;
+}
+
 const daemonStart = defineCommand({
   meta: {
     name: "start",
@@ -182,12 +195,6 @@ const daemonStart = defineCommand({
       type: "string",
       description: "Port to listen on (default: previous port, then random)",
     },
-    token: {
-      type: "string",
-      description:
-        "Also accept this token, stored as a hashed device token. " +
-        "Adopted once: after a rotation revokes it, passing it again does nothing",
-    },
     bind: {
       type: "string",
       description: "Bind address (default: auto-detect localhost + Tailscale)",
@@ -197,7 +204,15 @@ const daemonStart = defineCommand({
       description: "Run in foreground (default: detach)",
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
+    // `--token` is retired: refuse it out loud, so an old invocation does
+    // not start a daemon that silently signs nothing in.
+    const retired = retiredTokenFlag(rawArgs);
+    if (retired) {
+      console.error(retired);
+      process.exitCode = 1;
+      return;
+    }
     // Spawned by a detached start (ours, `ensureDaemonRunning`, a daemon
     // handing off in place): whoever spawned it decided, and cleared any stop
     // first if it was asked to. Anything else is someone typing `brane daemon
@@ -249,7 +264,7 @@ const daemonStart = defineCommand({
     }
 
     if (!spawned) process.env[VIA_ENV] = "brane daemon start --foreground";
-    await startServer({ port, db, token: args.token, bind: args.bind });
+    await startServer({ port, db, bind: args.bind });
   },
 });
 
@@ -361,27 +376,37 @@ const daemonStatus = defineCommand({
     }
 
     console.log(`Daemon status: ${alive ? "running" : "dead (stale entry)"}`);
-    console.log(`  pid:   ${pid}`);
-    console.log(`  port:  ${portRow?.value ?? "unknown"}`);
+    console.log(`  pid:     ${pid}`);
+    console.log(`  port:    ${portRow?.value ?? "unknown"}`);
     // This machine's CLI holds no token: it reaches the daemon over this
     // socket, which only this account can open.
     const socketRow = db.prepare("SELECT value FROM meta WHERE key = 'daemon_socket'").get() as
       | { value: string }
       | undefined;
-    console.log(`  sock:  ${socketRow?.value ?? "none (this shell cannot reach it; see `brane daemon logs`)"}`);
+    console.log(`  sock:    ${socketRow?.value ?? "none (this shell cannot reach it; see `brane daemon logs`)"}`);
     // Where the daemon came from, and where the tmux server did: an agent
     // inherits the tmux server's confinement, which is the daemon's only if
     // the daemon started that server (src/daemon/lifecycle.ts).
     const origin = alive ? readOrigin(db) : null;
     if (origin && origin.pid === pid) {
       const handoff = origin.handoff_from ? ` (restarted in place from pid ${origin.handoff_from})` : "";
-      console.log(`  from:  ${describeOrigin(origin)}${handoff}`);
+      console.log(`  from:    ${describeOrigin(origin)}${handoff}`);
     } else if (alive) {
-      console.log("  from:  unknown (started by an older brane)");
+      console.log("  from:    unknown (started by an older brane)");
+    }
+    // The version its package.json named at startup, what it names now,
+    // and which install that is: the daemon's own, from the script it
+    // recorded, never this CLI's (src/package-version.ts).
+    if (alive) {
+      const ours = origin && origin.pid === pid ? origin : null;
+      const running = ours?.version;
+      const onDisk = running && ours?.script ? readPackageVersion(rootOfScript(ours.script)) : null;
+      console.log(`  version: ${describeRunningVersion(running, onDisk)}`);
+      console.log(`  install: ${describeInstall(ours?.script)}`);
     }
     const tmuxServer = alive ? tmuxServerOrigin(resolveTmuxQuietly()) : null;
     if (tmuxServer) {
-      console.log(`  tmux:  server pid ${tmuxServer.pid} — ${describeOrigin(tmuxServer.origin)}`);
+      console.log(`  tmux:    server pid ${tmuxServer.pid} — ${describeOrigin(tmuxServer.origin)}`);
       if (origin && origin.pid === pid && originsDiffer(origin, tmuxServer.origin)) {
         console.log(
           "\nNote: agents start in the tmux server, and it was started from somewhere else than this daemon, " +
@@ -402,9 +427,9 @@ const daemonStatus = defineCommand({
         daysLeft < 0 ? `EXPIRED ${-daysLeft}d ago`
         : daysLeft === 0 ? "expires today"
         : `${daysLeft}d remaining`;
-      console.log(`  tls:   ${cert.notAfter.toISOString()} (${expiryLabel})`);
+      console.log(`  tls:     ${cert.notAfter.toISOString()} (${expiryLabel})`);
     } else {
-      console.log(`  tls:   none (daemon will provision one if Tailscale is running)`);
+      console.log(`  tls:     none (daemon will provision one if Tailscale is running)`);
     }
 
     if (!alive) {

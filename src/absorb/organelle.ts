@@ -88,6 +88,16 @@ function readNarrativeMeta(
   }
 }
 
+/** The `source` of an imported signal. An agent's keeps its sender, the
+ *  narrative id that sent it. A human's is always prefixed `organelle:`, so
+ *  an import file can never mint a source the live daemon stamps (`web`),
+ *  which agents take as the operator's voice (SECURITY.md, "Who a signal is
+ *  from"). */
+export function importedSignalSource(type: string, sender: string | null, fallback: string): string {
+  if (type === "agent_signal" && sender) return sender;
+  return sender ? `organelle:${sender}` : fallback;
+}
+
 /** Map organelle event_type → brane event type */
 function mapEventType(
   eventType: string,
@@ -394,7 +404,7 @@ export async function absorbOrganelle(
             const type = mapEventType(evt.event_type, evt.sender, allNarrativeIds);
             const msgSource =
               evt.event_type === "signal_received"
-                ? evt.sender || source
+                ? importedSignalSource(type, evt.sender, source)
                 : evt.speaker || orgNid;
 
             // Build content for started/stopped from extra
@@ -504,7 +514,7 @@ export async function absorbOrganelle(
               const type = mapEventType(evt.event_type, evt.sender, allNarrativeIds);
               const msgSource =
                 evt.event_type === "signal_received"
-                  ? evt.sender || source
+                  ? importedSignalSource(type, evt.sender, source)
                   : evt.speaker || orgNid;
 
               const payloads = copyAttachments(

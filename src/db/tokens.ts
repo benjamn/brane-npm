@@ -120,22 +120,26 @@ export function mintAgentToken(
  *  new token is, and the previous one stands. Without this split, a revive
  *  that raced another (a double tap) would revoke the running session's
  *  token and then fail to launch — leaving the live agent cut off by a revive
- *  that never happened. */
+ *  that never happened.
+ *
+ *  Returns the ids of the previous tokens it revoked: a bridge still
+ *  connected under one is the old session's, for the caller to close. */
 export function settleAgentLaunch(
   db: Database.Database,
   nid: string,
   token: string,
   launched: boolean,
   now: number = Date.now(),
-): void {
+): string[] {
   const hash = hashToken(token);
   if (launched) {
-    db.prepare(
-      "UPDATE tokens SET revoked_at = ? WHERE kind = 'agent' AND owner_nid = ? AND revoked_at IS NULL AND hash != ?",
-    ).run(now, nid, hash);
-  } else {
-    db.prepare("UPDATE tokens SET revoked_at = ? WHERE hash = ? AND revoked_at IS NULL").run(now, hash);
+    const rows = db.prepare(
+      "UPDATE tokens SET revoked_at = ? WHERE kind = 'agent' AND owner_nid = ? AND revoked_at IS NULL AND hash != ? RETURNING id",
+    ).all(now, nid, hash) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
   }
+  db.prepare("UPDATE tokens SET revoked_at = ? WHERE hash = ? AND revoked_at IS NULL").run(now, hash);
+  return [];
 }
 
 /** The id of `nid`'s live agent token row, if it has one. */
@@ -652,10 +656,10 @@ export class DbTokenStore implements TokenStore {
 
 /** Advice while an adopted token is still live, or null. Daemons before
  *  hashing printed their token into `daemon.log` at every start, and a
- *  `--token` sits in argv and its config, so an adopted token should be
- *  retired: one rotation, from the device in hand or the shell, then re-meld
- *  the others. (Re-melding first would be undone: a rotation revokes every
- *  other device row.) Keyed on `origin`, not the label, so renaming the
+ *  `--token` (retired) sat in argv and its config, so an adopted token
+ *  should be retired: one rotation, from the device in hand or the shell,
+ *  then re-meld the others. (Re-melding first would be undone: a rotation
+ *  revokes every other device row.) Keyed on `origin`, not the label, so renaming the
  *  device does not silence it. */
 export function legacyTokenWarning(db: Database.Database): string | null {
   const live = db
@@ -666,7 +670,7 @@ export function legacyTokenWarning(db: Database.Database): string | null {
   if (!live) return null;
   return (
     "a token that existed as plaintext before it was hashed is still valid " +
-    "(older brane versions printed theirs in daemon.log, and a --token sits in argv and its config). " +
+    "(older brane versions printed theirs in daemon.log, and a retired --token sat in argv and its config). " +
     'Retire it with "Sign out other devices" in the app, or `brane token rotate`, then re-meld your devices.'
   );
 }
@@ -740,10 +744,10 @@ export interface TokenBootstrap {
  * a *device* row, so those devices keep working, and the `meta` row is
  * dropped. Its plaintext leaves the file with everything else, so from then
  * on it exists only on the devices that hold it, and dies with the first
- * rotation like any other device token. A `--token` passed on the command line is adopted
- * the same way, labelled as configured. A token whose hash is already known
+ * rotation like any other device token. A token whose hash is already known
  * — live or revoked — is never adopted again, so a revoked token cannot come
- * back through a stale file or a stale `--token`.
+ * back through a stale file. (`brane daemon start --token` used to be adopted
+ * the same way; it is retired, and refused.)
  */
 /** The label of a device row `brane meld --remote` sent as a hash. */
 export const REMOTE_MELD_LABEL = "melded remotely";
@@ -760,7 +764,6 @@ export function bootstrapTokens(
   opts: {
     /** `.daemon_token`, read once for what an older brane left in it. */
     tokenFile: string;
-    configured?: string;
     /** SHA-256 hashes of device tokens minted elsewhere — `brane meld
      *  --remote` keeps the token on the operator's machine and sends the machine only
      *  this (`BRANE_DEVICE_TOKEN_SHA256`). Each becomes a device row unless
@@ -802,7 +805,6 @@ export function bootstrapTokens(
     // here; it is retired below.
     adopt(fileToken, LEGACY_TOKEN_LABEL);
     adopt(metaRow?.value, LEGACY_TOKEN_LABEL);
-    adopt(opts.configured, "configured with --token");
     for (const hash of opts.configuredHashes ?? []) {
       if (store.known(hash)) continue;
       // Minted, not adopted: like any QR, it lapses if nobody scans it.

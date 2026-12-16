@@ -496,6 +496,11 @@ export function applyMigrations(db: Database.Database): void {
   if (!launchCols.has("launched_by")) {
     db.exec("ALTER TABLE narratives ADD COLUMN launched_by TEXT");
   }
+  // Pid of the tmux server the session was last seen on
+  // (src/daemon/bridge-liveness.ts).
+  if (!launchCols.has("tmux_server_pid")) {
+    db.exec("ALTER TABLE narratives ADD COLUMN tmux_server_pid INTEGER");
+  }
   // Which branes the operator has hidden (src/db/branes.ts). A brane has no
   // row of its own anywhere else — it is the brane_id its narratives share —
   // so a row here is written lazily by the first archive and never deleted;
@@ -577,7 +582,13 @@ export function applyMigrations(db: Database.Database): void {
       ended_by     TEXT,
       last_line    TEXT,
       event_seq    INTEGER,
-      excerpt      TEXT
+      excerpt      TEXT,
+      ongoing      INTEGER NOT NULL DEFAULT 0,
+      cwd          TEXT,
+      wakes        INTEGER NOT NULL DEFAULT 0,
+      last_woke    TEXT,
+      muted_at     INTEGER,
+      resumed_from INTEGER
     )
   `);
   // `excerpt` (JSON, src/db/watches.ts WatchExcerpt): the numbered lines a
@@ -589,6 +600,22 @@ export function applyMigrations(db: Database.Database): void {
   // as failed. Added after the table first shipped.
   if (!(db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === "fail_re")) {
     db.exec("ALTER TABLE watches ADD COLUMN fail_re TEXT");
+  }
+  // `--ongoing` and `brane watch resume`: whether the watch wakes mid-run,
+  // where its command ran, how many times it has woken and on what line, when
+  // it was muted, and the ended watch it carries on from. Added after the
+  // table first shipped.
+  for (const [name, type] of [
+    ["ongoing", "INTEGER NOT NULL DEFAULT 0"],
+    ["cwd", "TEXT"],
+    ["wakes", "INTEGER NOT NULL DEFAULT 0"],
+    ["last_woke", "TEXT"],
+    ["muted_at", "INTEGER"],
+    ["resumed_from", "INTEGER"],
+  ]) {
+    if (!(db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === name)) {
+      db.exec(`ALTER TABLE watches ADD COLUMN ${name} ${type}`);
+    }
   }
   db.exec("CREATE INDEX IF NOT EXISTS watches_running ON watches (ended_at, narrative_id)");
 }

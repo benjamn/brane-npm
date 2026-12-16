@@ -53,7 +53,7 @@ import { readRecolorSalt, bumpRecolorSalt } from "@/lib/recolor";
 import { glowHueFor, recolorGlowHue } from "@/lib/glow-hues";
 import { NarrativeMetaLine, NarrativeIdentity, SUMMARY_LINE_HEIGHT, SUMMARY_MARGIN_TOP } from "@/components/NarrativeMeta";
 import QrModal from "@/components/QrModal";
-import { MarkdownContent } from "@/components/Markdown";
+import { MarkdownContent, protocolsLinkedIn } from "@/components/Markdown";
 import { narrativeHref, fileHref, inAppLinkProps, trackHref } from "@/lib/routes";
 import { downloadUrl, downloadNameFor } from "@/lib/download";
 import FilesView, { parseRelLink, type FilesViewHandle } from "@/components/FilesView";
@@ -63,7 +63,7 @@ import VideoPlayer, { type VideoStart } from "@/components/VideoPlayer";
 import { galleryPaths, mergeGallery } from "@shared/lightbox-gallery";
 import CopyButton from "@/components/CopyButton";
 import WikiReader, { type WikiTarget } from "@/components/WikiReader";
-import { protocolReaderTarget, protocolSourceLabel } from "@shared/protocol-names";
+import { protocolCommandNames, protocolReaderTarget, protocolSourceLabel, type ProtocolNamespace } from "@shared/protocol-names";
 import { useProtocolView } from "@/lib/protocols";
 import { MarkdownLinksProvider } from "@/components/MarkdownLinks";
 import { isSystemEvent, systemLine, agentTypeOf } from "@shared/narrative-format";
@@ -87,6 +87,9 @@ import {
 import { useAppHost } from "@/lib/appHost";
 import { FINE_POINTER, CARD_TITLE_LINE, CARD_TITLE_GAP, CARD_SIDE_PAD } from "@/lib/pointer";
 import { visiblePanes, selectPane } from "@shared/pane-layout";
+import { applySuggestion, mergeProtocolRecency, slashTokenAt, suggestProtocols, type CatalogEntry, type SlashToken } from "@shared/protocol-suggest";
+import { ProtocolStrip } from "@/components/ProtocolStrip";
+import { readProtocolRecency, recordProtocolUse } from "@/lib/protocolRecency";
 
 interface PendingPayload {
   id: string;
@@ -404,11 +407,16 @@ const InputBar = memo(function InputBar({
   chatActive,
   selection,
   onDeselect,
+  protocols,
 }: {
   conn: ConnectionParams | null;
   nid: string;
   loadEvents: () => Promise<void>;
   chatActive: boolean;
+  // The protocols this narrative's agent would resolve, for the `/`
+  // typeahead. Held by the screen and filtered here on each keystroke, so
+  // typing never waits on the network.
+  protocols: CatalogEntry[];
   // The chat's message selection. Subscribed to *here* rather than passed down
   // as an array: the seqs ride along as the `re` array of the next signal, and
   // the composer is one component, so waking it on a tap costs one render
@@ -424,6 +432,31 @@ const InputBar = memo(function InputBar({
   const [sending, setSending] = useState(false);
   const [hasText, setHasText] = useState(false);
   const [pendingPayloads, setPendingPayloads] = useState<PendingPayload[]>([]);
+  // The `/command` under the caret, if any. State only changes when the token
+  // does, so ordinary typing re-renders nothing; typing a `/word` re-renders
+  // the composer and its strip, which is the point.
+  const [slash, setSlash] = useState<SlashToken | null>(null);
+  // The slash Escape dismissed: the strip stays closed for that word, and
+  // opens again for the next one.
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+  // Which protocols this device sent last, ordering a lone `/`. Storage is
+  // the copy of record (expo/lib/protocolRecency.ts): another mounted chat or
+  // tab may have written since, so a lone `/` re-reads it, and each send that
+  // used one merges into it.
+  const [recency, setRecency] = useState(() => (Platform.OS === "web" ? readProtocolRecency() : {}));
+  useEffect(() => {
+    if (slash && slash.query === "") setRecency((prev) => mergeProtocolRecency(prev, readProtocolRecency()));
+  }, [slash]);
+  // The strip, so focus moving from the textarea into a chip (Shift-Tab)
+  // doesn't close it under the focus.
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  // What the chat links, from the same catalog: the names a send is checked
+  // against when noting which protocols it used.
+  const knownCommands = useMemo(() => {
+    const layers: Record<string, ProtocolNamespace[]> = {};
+    for (const p of protocols) layers[p.name] = p.layers?.map((l) => l.from) ?? [p.from ?? "brane"];
+    return new Set(protocolCommandNames(layers));
+  }, [protocols]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<TextInput>(null);
   const refocusAfterSendRef = useRef(false);
@@ -490,6 +523,36 @@ const InputBar = memo(function InputBar({
       }, 300);
     }
   }, [draftKey]);
+
+  // Read the caret and recompute the `/command` it sits in. Web only: the
+  // strip is DOM. A selection (rather than a caret) is never a word being
+  // typed.
+  const updateSlash = useCallback(() => {
+    if (Platform.OS !== "web") return;
+    const el = inputRef.current as unknown as HTMLTextAreaElement | null;
+    const next = el && el.selectionStart === el.selectionEnd ? slashTokenAt(el.value, el.selectionStart) : null;
+    setSlash((prev) =>
+      prev && next && prev.start === next.start && prev.end === next.end && prev.query === next.query ? prev : next);
+    if (!next) setDismissedAt(null);
+  }, []);
+
+  const suggestions = useMemo(
+    () => (slash && slash.start !== dismissedAt ? suggestProtocols(slash.query, protocols, recency) : []),
+    [slash, dismissedAt, protocols, recency],
+  );
+
+  const pickProtocol = useCallback((command: string) => {
+    const el = inputRef.current as unknown as HTMLTextAreaElement | null;
+    if (!el) return;
+    const token = slashTokenAt(el.value, el.selectionStart);
+    if (!token) return;
+    const { text, caret } = applySuggestion(el.value, token, command);
+    el.value = text;
+    el.setSelectionRange(caret, caret);
+    handleChangeText(text);
+    setSlash(null);
+    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+  }, [handleChangeText]);
 
   // Focus the composer when the Chat tab becomes (or starts) active. Web only:
   // on mobile, programmatic focus would pop the soft keyboard up unexpectedly.
@@ -659,6 +722,7 @@ const InputBar = memo(function InputBar({
       if (reSeqs.length > 0) onDeselect();
       textRef.current = "";
       setHasText(false);
+      setSlash(null);
       // Clear saved draft — and cancel the debounced save still pending from
       // the last keystroke. Tab-Enter routinely sends inside that 300 ms
       // window, and a send that also returns inside it would otherwise be
@@ -689,12 +753,21 @@ const InputBar = memo(function InputBar({
       // the new message is followed only if the view is already at the
       // bottom, which the chat scroller does by itself.
       loadEvents();
+      // Last, and on its own: the signal is sent and the composer cleared, so
+      // nothing here may make a sent message look unsent. Noting which
+      // protocols it used is bookkeeping for the strip's order.
+      if (Platform.OS === "web" && text) {
+        try {
+          const used = protocolsLinkedIn(text, knownCommands);
+          if (used.length > 0) setRecency((prev) => recordProtocolUse(prev, used));
+        } catch {}
+      }
     } catch {
       // TODO: show error
     } finally {
       setSending(false);
     }
-  }, [conn, nid, draftKey, pendingPayloads, reSeqs, onDeselect, loadEvents]);
+  }, [conn, nid, draftKey, pendingPayloads, reSeqs, onDeselect, loadEvents, knownCommands]);
 
   // Refocus the composer after a send completes. Runs once `sending` flips
   // back to false (which re-enables the textarea so it can accept focus).
@@ -730,7 +803,18 @@ const InputBar = memo(function InputBar({
           ))}
         </View>
       )}
-      <View style={styles.inputRow} dataSet={{ composer: "1" }}>
+      {suggestions.length > 0 && (
+        <ProtocolStrip
+          ref={stripRef}
+          suggestions={suggestions}
+          onPick={pickProtocol}
+          onFocusLeave={(next) => {
+            if (next !== inputRef.current) setSlash(null);
+          }}
+        />
+      )}
+      {/* With the strip open, the line above the input is the strip's. */}
+      <View style={[styles.inputRow, suggestions.length > 0 && styles.inputRowUnderStrip]} dataSet={{ composer: "1" }}>
         {Platform.OS === "web" && (
           <Pressable
             onPress={handleFilePick}
@@ -765,7 +849,21 @@ const InputBar = memo(function InputBar({
               lineHeight: "22px",
               boxSizing: "border-box",
             } as React.CSSProperties}
-            onChange={(e) => handleChangeText(e.target.value)}
+            onChange={(e) => {
+              handleChangeText(e.target.value);
+              updateSlash();
+            }}
+            onSelect={updateSlash}
+            onBlur={(e) => {
+              // Into a chip (Shift-Tab) keeps the strip; anywhere else closes it.
+              if (!stripRef.current?.contains(e.relatedTarget as Node | null)) setSlash(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && slash && suggestions.length > 0) {
+                e.preventDefault();
+                setDismissedAt(slash.start);
+              }
+            }}
             placeholder="Compose message..."
             disabled={sending}
             autoComplete="off"
@@ -1119,7 +1217,7 @@ export default function ChatView() {
     line?: string;
   }>();
   const router = useRouter();
-  const { conn, subscribe, unsubscribe, onHint, onMeta, onStatus, onToolUses, narrativeIds, protocolLayers: braneProtocolLayers } = useBrane();
+  const { conn, subscribe, unsubscribe, onHint, onMeta, onStatus, onToolUses, narrativeIds, protocolLayers: braneProtocolLayers, protocolCatalog: braneProtocolCatalog } = useBrane();
   const [events, setEvents] = useState<NarrativeEvent[]>([]);
   // What a screen reader hears when a message lands: the newest event, as
   // "speaker: first 240 characters", through a polite live region. Nothing
@@ -2507,6 +2605,7 @@ export default function ChatView() {
           chatActive={activeTab === "chat"}
           selection={selection}
           onDeselect={handleDeselect}
+          protocols={protocolView.loaded ? protocolView.catalog : braneProtocolCatalog}
         />
       </View>
       {/* Terminal view */}
@@ -2970,6 +3069,9 @@ const styles = StyleSheet.create({
     borderTopColor: "rgb(216, 216, 216)",
     backgroundColor: "#1a1a1a",
     alignItems: "flex-end",
+  },
+  inputRowUnderStrip: {
+    borderTopWidth: 0,
   },
   input: {
     flex: 1,

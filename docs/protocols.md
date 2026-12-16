@@ -208,13 +208,56 @@ and gets the local one, which carries the original along by name.
 `read_protocol` runs, so a chat links and opens exactly what its agent would
 read. It returns what `list_protocols` does, `protocols` (each with
 `from`, `path`, `layers`, and a description: frontmatter's `description:`,
-else the first prose line) and `ignored`, plus two fields only the app
+else the first sentence of the first prose paragraph, its hard-wrapped
+lines joined; `describeProtocol` in `src/protocols.ts`) and `ignored`, plus two fields only the app
 uses: `namespaces`, and `commands`, every name that resolves to a file,
 bare and qualified. The chat's known-protocol set is `commands`, so
 `/brane.idle` links with no change to the linkifier. Without `nid` it is
 home and brane, for screens with no narrative. A chat uses that
 connection-wide set until its own has loaded, and keeps it if the fetch
 fails, so its links never start dark.
+
+### The `/` typeahead
+
+Typing a `/command` in the composer opens the line above the input into a
+row of chips (`expo/components/ProtocolStrip.tsx`); tapping one replaces the
+word with `/name ` and keeps the keyboard up. It costs no request: the
+catalog rides in on the same `GET /api/protocols?nid=` fetch
+(`useProtocolView`'s `catalog`, the connection-wide one until it answers),
+and each keystroke filters it in memory, in `src/shared/protocol-suggest.ts`:
+
+- **What counts as a command being typed** (`slashTokenAt`): a `/` at the
+  start of the text or after whitespace or an opening bracket, then the
+  characters `PROTOCOL_PATTERN` links, up to the caret. `src/sha`, `and/or`,
+  `/2026` and a finished `/word ` open nothing.
+- **Matching is per dotted segment.** Each piece of the query is a prefix of
+  the same piece of the name, without case, so `/b.s` offers
+  `/brane.scribe` and `/brane.summarize`, and `/h.s` offers
+  `/home.summarize` where home has one. An undotted query offers bare names,
+  matching their start or any later `_`/`-`/`.` word (`/loop` finds
+  `/LIVE_loop`), and a dotted one offers qualified names too.
+- **Order is precedence.** Whole-prefix matches first, then fold, home,
+  brane (`SEARCH_ORDER`), then a file in force before one it shadows, then
+  alphabetical. A fold chip is marked green and a home chip blue; a shadowed
+  built-in (`/brane.review` beside a fold's `/review`) is dimmed.
+- **A lone `/` is different**: `/help` first, then what this device sent
+  most recently, newest first, then the rest in the order above. Recency is
+  per device by choice (claude-x80hd5rl:23): `expo/lib/protocolRecency.ts`
+  keeps `brane:protocol-recency` in `localStorage`, at most 50 names, and a
+  private window simply gets precedence order. A send records the
+  `/commands` its text links, found by `protocolsLinkedIn`
+  (`expo/components/Markdown.tsx`), which is the chat bubble's own parse read
+  back with `linkedProtocols`, not a second scanner, so a code span holding
+  only `/ramify` counts and `/ramify` in a fence doesn't. `/brane.review`
+  counts as `review`. Shared, cross-device recency would be a daemon table
+  fed from `announceEvent`; not built.
+- `prelude` is never offered. Escape closes the row for the word being
+  typed. Tab is not taken: it still moves to 🦋, for Tab-Enter sending.
+- A chip's tooltip is its protocol's description, with code-span and bold
+  marks dropped.
+- Scrolling the row sideways never swipes the pane to the terminal: the
+  strip holds a horizontal pan to itself with `useHorizontalPanGuard`
+  (`expo/lib/panGuard.ts`), as code blocks and tool rows do.
 
 The reader shows one file per page. Each namespace is a source for
 `/api/wiki/read`: `protocols` (brane, the label it always had),

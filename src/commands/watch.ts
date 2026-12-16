@@ -10,6 +10,10 @@
  * in the foreground: the agent starts `brane watch` as a background job,
  * which is what detaches it.
  *
+ * `--ongoing` is the exception: it arms the watch, hands it to a copy of
+ * itself in a session of its own, and returns at once, so the watch goes on
+ * collecting after the pane, tmux and the agent are gone.
+ *
  * The daemon never runs the command itself: a child of the daemon would
  * hold this account's standing over `daemon.sock`, which is why
  * `POST /api/run` is closed to agents.
@@ -29,12 +33,23 @@ import {
   type DaemonEndpoint,
 } from "../daemon/client.js";
 import { parseDuration } from "./memory.js";
-import { EXCERPT_LINES, looksLikeError, WATCH_DEADLINE_GRACE_MS, type ExcerptLine, type WatchExcerpt } from "../db/watches.js";
+import {
+  EXCERPT_LINES,
+  formatElapsed,
+  looksLikeError,
+  WAKE_COMPARE_CHARS,
+  WAKE_LINES,
+  WATCH_DEADLINE_GRACE_MS,
+  type ExcerptLine,
+  type WatchExcerpt,
+  type WatchWake,
+} from "../db/watches.js";
 
 export const WATCH_USAGE = `Usage:
-  brane watch [--label <text>] [--until <regex>] [--fail <regex>] [--timeout <duration>] [--into <nid>] -- <command…>
+  brane watch [--label <text>] [--until <regex>] [--fail <regex>] [--timeout <duration>] [--into <nid>] [--ongoing] -- <command…>
   brane watch list
   brane watch stop <id>
+  brane watch resume <id>
   brane watch log <id> [--grep <regex>]… [-i] [-C|-A|-B <n>] [--head <n> | --tail <n> | --all] [--raw]
 
 Runs <command> and, when it ends, writes one line into your narrative,
@@ -55,6 +70,18 @@ kubectl wait, tail -f with --until), or put the loop inside it:
   --timeout <duration>  stop it after this long (default 1h; e.g. 30m, 2h, 90s)
   --into <nid>          the narrative it wakes; required from the shell, and an
                         agent's watch always lands in its own narrative
+  --ongoing             wake on every new line of output, not only at the end. A line
+                        that repeats the one before it wakes nobody, so a loop that
+                        prints a status reports only changes; stderr never wakes.
+                        It detaches and returns at once (no background job), runs
+                        for up to 7d unless --timeout says less, and keeps writing
+                        to your narrative when you are not running. Lines close
+                        together are one event; 20 wakes in an hour mute it:
+  brane watch --ongoing --until '^(MERGED|CLOSED)' -- sh -c 'while :; do <status>; sleep 60; done'
+
+brane watch resume <id> runs an ended watch's command again, in the same
+directory with the same options: after a crash or a reboot, say. An
+ongoing one wakes you only if its output has changed since it last did.
 
 Its output is mirrored here, kept whole in ~/.brane/watches/<id>.log, and
 its tail is shown beside your conversation in the app.
@@ -67,11 +94,13 @@ way (12: a match, 13- context, -- between runs; -i, -C/-A/-B as grep has
 them), and --head / --tail then count matches. --raw is the bytes as
 written.
 
-list, stop and log are subcommands: to watch a program of one of those
+list, stop, resume and log are subcommands: to watch a program of one of those
 names, put it after --  (brane watch -- log stream …).`;
 
 export type WatchArgv =
-  | { mode: "arm"; label?: string; until?: string; fail?: string; timeoutMs?: number; into?: string; command: string[] }
+  | { mode: "arm"; label?: string; until?: string; fail?: string; timeoutMs?: number; into?: string; ongoing?: boolean; command: string[] }
+  | { mode: "resume"; id: number }
+  | { mode: "runner" }
   | { mode: "list" }
   | { mode: "stop"; id: number }
   | ({ mode: "log"; id: number } & WatchLogOptions)
@@ -96,6 +125,10 @@ export interface WatchLogOptions {
 
 /** What `brane watch log` shows when not told how much. */
 export const DEFAULT_LOG_LINES = 100;
+
+/** How `--ongoing` starts the copy of itself that runs the watch: what it
+ *  needs, the watch's secret included, comes on its stdin, never its argv. */
+const RUNNER_FLAG = "--detached-runner";
 
 const LOG_USAGE =
   "Usage: brane watch log <id> [--grep <regex>]… [-i] [-C|-A|-B <n>] [--head <n> | --tail <n> | --all] [--raw]";
@@ -265,8 +298,13 @@ export function parseWatchArgv(argv: readonly string[]): WatchArgv {
     if (argv.length !== 2 || !/^[1-9]\d*$/.test(argv[1])) return { error: "Usage: brane watch stop <id>" };
     return { mode: "stop", id: Number(argv[1]) };
   }
+  if (argv[0] === "resume") {
+    if (argv.length !== 2 || !/^[1-9]\d*$/.test(argv[1])) return { error: "Usage: brane watch resume <id>" };
+    return { mode: "resume", id: Number(argv[1]) };
+  }
+  if (argv[0] === RUNNER_FLAG && argv.length === 1) return { mode: "runner" };
   if (argv[0] === "log") return parseLogArgv(argv.slice(1));
-  const out: { label?: string; until?: string; fail?: string; timeoutMs?: number; into?: string } = {};
+  const out: { label?: string; until?: string; fail?: string; timeoutMs?: number; into?: string; ongoing?: boolean } = {};
   let i = 0;
   for (; i < argv.length; i++) {
     const arg = argv[i];
@@ -276,6 +314,10 @@ export function parseWatchArgv(argv: readonly string[]): WatchArgv {
     }
     if (arg === "--help" || arg === "-h") return { mode: "help" };
     if (!arg.startsWith("-")) break;
+    if (arg === "--ongoing") {
+      out.ongoing = true;
+      continue;
+    }
     const eq = arg.indexOf("=");
     const name = eq === -1 ? arg : arg.slice(0, eq);
     if (!["--label", "--until", "--fail", "--timeout", "--into"].includes(name)) return { error: `Unknown option ${name}` };
@@ -325,6 +367,11 @@ const TAIL_LINES = 40;
 const TAIL_BYTES = 6 * 1024;
 /** How often, at most, the tail is sent while output is arriving. */
 const TAIL_FLUSH_MS = 1_000;
+/** An ongoing watch sends its news once output has been quiet this long, */
+const WAKE_QUIET_MS = 2_000;
+/** or has been arriving without a pause for this long. */
+const WAKE_MAX_WAIT_MS = 15_000;
+const WAKE_RETRY_MS = 5_000;
 /** How long the command gets to exit after SIGTERM before SIGKILL. */
 const KILL_GRACE_MS = 5_000;
 /** Pause before re-dialling the stop line after it drops (a daemon
@@ -354,6 +401,10 @@ export class OutputTail {
   matchedBy: "until" | "fail" | null = null;
   matchedLine: string | null = null;
 
+  /** Lines that may wake (`push(…, true)`), since they were last taken. */
+  private fresh: ExcerptLine[] = [];
+  private wakeable = false;
+
   constructor(
     private until: RegExp | null = null,
     private fail: RegExp | null = null,
@@ -361,7 +412,8 @@ export class OutputTail {
 
   /** Feed a chunk; returns the first line that matched `--until` or
    *  `--fail`, if one completed in this chunk (`matchedBy` says which). */
-  push(chunk: string): string | null {
+  push(chunk: string, wakeable = false): string | null {
+    this.wakeable = wakeable;
     const text = this.partial + chunk;
     const parts = text.split(/\r?\n/);
     this.partial = parts.pop() ?? "";
@@ -397,6 +449,7 @@ export class OutputTail {
     if (line.trim() !== "") {
       this.last = line;
       this.note(line);
+      if (this.wakeable) this.fresh.push({ n: this.newlines + 1, text: line });
     }
     // `--fail` first: a line that matches both is a failure, because a
     // false pass costs more than a false failure.
@@ -410,6 +463,19 @@ export class OutputTail {
       if (verdict === "fail" && line.trim() !== "") this.firstError = { n: this.newlines + 1, text: line };
     }
     return line;
+  }
+
+  /** The wakeable lines since the last call. */
+  takeFresh(): ExcerptLine[] {
+    const lines = this.fresh;
+    this.fresh = [];
+    return lines;
+  }
+
+  /** The agent has been told of everything so far: an error from before now
+   *  is old news to a failure's quote. */
+  told(): void {
+    this.firstError = null;
   }
 
   private note(text: string): void {
@@ -443,6 +509,75 @@ export class OutputTail {
     let out = this.lines.join("\n") + (this.partial ? `\n${this.partial}` : "");
     if (Buffer.byteLength(out) > TAIL_BYTES) out = out.slice(-TAIL_BYTES);
     return out;
+  }
+}
+
+/** What an ongoing watch tells its agent, decided line by line: a line that
+ *  repeats the one before it is no news, and lines that come close together
+ *  are one wake. The batch being sent is kept apart and unchanged until it
+ *  is accepted, so a retry is the same batch and the daemon can tell. */
+export class WakeQueue {
+  private prev: string | null;
+  private pending: ExcerptLine[] = [];
+  private dropped = 0;
+  private batch = 0;
+  private sending: WatchWake | null = null;
+  muted = false;
+
+  /** `lastWoke`: the line a resumed watch last woke on. */
+  constructor(lastWoke: string | null = null) {
+    this.prev = lastWoke;
+  }
+
+  /** Returns whether any of these lines is news. */
+  add(lines: readonly ExcerptLine[]): boolean {
+    let news = false;
+    for (const line of lines) {
+      const key = line.text.slice(0, WAKE_COMPARE_CHARS);
+      if (key === this.prev) continue;
+      this.prev = key;
+      if (this.muted) continue;
+      news = true;
+      this.pending.push(line);
+      if (this.pending.length > WAKE_LINES) {
+        this.pending.shift();
+        this.dropped++;
+      }
+    }
+    return news;
+  }
+
+  /** The batch to send now: the one still unanswered, else what is pending. */
+  next(): WatchWake | null {
+    if (this.sending) return this.sending;
+    if (this.muted || this.pending.length === 0) return null;
+    this.sending = {
+      batch: ++this.batch,
+      lines: this.pending.map((l) => ({ ...l, text: l.text.slice(0, WAKE_COMPARE_CHARS) })),
+      dropped: this.dropped,
+      last: this.pending.at(-1)!.text.slice(0, WAKE_COMPARE_CHARS),
+    };
+    this.pending = [];
+    this.dropped = 0;
+    return this.sending;
+  }
+
+  accepted(muted: boolean): void {
+    this.sending = null;
+    if (!muted) return;
+    this.muted = true;
+    this.pending = [];
+    this.dropped = 0;
+  }
+
+  /** What the end's report carries: everything not yet accepted, less the
+   *  line the end itself quotes. */
+  rest(quoted: string | null): WatchWake[] {
+    const first = this.sending;
+    this.sending = null;
+    if (quoted !== null && this.pending.at(-1)?.text === quoted) this.pending.pop();
+    const second = this.next();
+    return [first, second].filter((w): w is WatchWake => w !== null);
   }
 }
 
@@ -509,6 +644,14 @@ interface Armed {
   log: string | null;
   deadline_at: number;
   timeout_ms: number;
+  /** What it runs, as the daemon holds it: the same for a resumed watch. */
+  command: string[];
+  label?: string;
+  until?: string;
+  fail?: string;
+  cwd?: string;
+  ongoing?: boolean;
+  last_woke?: string;
 }
 
 interface EndedAnswer {
@@ -522,7 +665,7 @@ interface EndedAnswer {
 async function watchCall(
   endpoint: DaemonEndpoint,
   armed: Armed,
-  route: "output" | "finish" | "hold",
+  route: "output" | "wake" | "finish" | "hold",
   body?: unknown,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
   const res = await sendToDaemon(
@@ -553,29 +696,61 @@ function signalNumber(signal: NodeJS.Signals): number {
 
 type Finishing = { end: "until" | "fail" | "timeout" | "interrupted" | "stopped"; signal?: string; by?: string | null } | null;
 
-/** Run the watch: arm it, run the command, report its end. Resolves to the
- *  exit code `brane watch` should leave with. */
-async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise<number> {
+/** Arm a watch, or resume one, and run it: here, or detached when it is
+ *  ongoing. Resolves to the exit code `brane watch` should leave with. */
+async function armAndRun(argv: Extract<WatchArgv, { mode: "arm" | "resume" }>): Promise<number> {
   const endpoint = await resolveDaemonEndpoint();
   warnIfVersionMismatch(endpoint);
   const armed = await daemonRequest<Armed>(endpoint, "/api/watches", {
     method: "POST",
-    body: {
-      command: argv.command,
-      ...(argv.label ? { label: argv.label } : {}),
-      ...(argv.until ? { until: argv.until } : {}),
-      ...(argv.fail ? { fail: argv.fail } : {}),
-      ...(argv.timeoutMs ? { timeout_ms: argv.timeoutMs } : {}),
-      ...(argv.into ? { into: argv.into } : {}),
-    },
+    body:
+      argv.mode === "resume"
+        ? { resume: argv.id }
+        : {
+            command: argv.command,
+            cwd: process.cwd(),
+            ...(argv.label ? { label: argv.label } : {}),
+            ...(argv.until ? { until: argv.until } : {}),
+            ...(argv.fail ? { fail: argv.fail } : {}),
+            ...(argv.timeoutMs ? { timeout_ms: argv.timeoutMs } : {}),
+            ...(argv.into ? { into: argv.into } : {}),
+            ...(argv.ongoing ? { ongoing: true } : {}),
+          },
   });
-  const name = `watch ${armed.id}${argv.label ? ` (${argv.label})` : ""}`;
+  const name = `watch ${armed.id}${armed.label ? ` (${armed.label})` : ""}`;
+  const resumed = argv.mode === "resume" ? `, carrying on from watch ${argv.id}` : "";
   const own = process.env.BRANE_NARRATIVE_ID === armed.narrative;
-  console.log(
-    own
-      ? `armed ${name}; return to listen; its end will wake you`
-      : `armed ${name} into ${armed.narrative}; its end will wake whoever listens there`,
-  );
+  const what = armed.ongoing ? "new output and its end" : "its end";
+  const line = own
+    ? `armed ${name}${resumed}; return to listen; ${what} will wake you`
+    : `armed ${name}${resumed} into ${armed.narrative}; ${what} will wake whoever listens there`;
+  if (!armed.ongoing) {
+    console.log(line);
+    return runArmedWatch(endpoint, armed);
+  }
+  await detachRunner({ endpoint: { ...endpoint, token: null }, armed });
+  console.log(`${line}. It runs on its own, for up to ${formatElapsed(armed.timeout_ms)}; brane watch stop ${armed.id} ends it`);
+  return 0;
+}
+
+/** Hand an armed watch to a copy of this program in a session of its own,
+ *  out of reach of the pane's hangup and of the harness's job control. */
+async function detachRunner(handoff: { endpoint: DaemonEndpoint; armed: Armed }): Promise<void> {
+  const runner = spawn(process.execPath, [...process.execArgv, process.argv[1], "watch", RUNNER_FLAG], {
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  await new Promise<void>((resolve, reject) => {
+    runner.once("error", reject);
+    runner.stdin!.once("error", reject);
+    runner.stdin!.end(JSON.stringify(handoff), () => resolve());
+  });
+  runner.unref();
+}
+
+/** Run an armed watch's command and report its end. */
+async function runArmedWatch(endpoint: DaemonEndpoint, armed: Armed): Promise<number> {
+  const name = `watch ${armed.id}${armed.label ? ` (${armed.label})` : ""}`;
 
   let log: WriteStream | null = null;
   let logged = 0;
@@ -589,7 +764,8 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     }
   }
 
-  const tail = new OutputTail(argv.until ? new RegExp(argv.until) : null, argv.fail ? new RegExp(argv.fail) : null);
+  const tail = new OutputTail(armed.until ? new RegExp(armed.until) : null, armed.fail ? new RegExp(armed.fail) : null);
+  const wakes = armed.ongoing ? new WakeQueue(armed.last_woke ?? null) : null;
   let finishing: Finishing = null;
   let endedByDaemon: EndedAnswer | null = null;
   let done = false;
@@ -632,6 +808,47 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     flushTimer ??= setTimeout(sendTail, TAIL_FLUSH_MS);
   };
 
+  // An ongoing watch's news: sent once output has been quiet for a moment,
+  // or has gone on long enough; one batch at a time, the same one again
+  // until the daemon has it.
+  let quietTimer: NodeJS.Timeout | null = null;
+  let newsSince: number | null = null;
+  let inFlight = false;
+  const clearWakeTimer = () => {
+    if (quietTimer) clearTimeout(quietTimer);
+    quietTimer = null;
+  };
+  const sendWake = async () => {
+    clearWakeTimer();
+    if (!wakes || inFlight || done) return;
+    const wake = wakes.next();
+    if (!wake) return;
+    newsSince = null;
+    inFlight = true;
+    let retry = true;
+    try {
+      const { status, data } = await watchCall(endpoint, armed, "wake", wake);
+      if (status === 410) onEndedElsewhere(data as EndedAnswer);
+      // Anything else but a 5xx would be answered the same again.
+      if (status < 500) {
+        retry = false;
+        wakes.accepted(data.muted === true);
+        tail.told();
+      }
+    } catch {}
+    inFlight = false;
+    if (done) return;
+    if (retry) quietTimer = setTimeout(() => void sendWake(), WAKE_RETRY_MS);
+    else if (newsSince !== null) armWake();
+  };
+  const armWake = () => {
+    newsSince ??= Date.now();
+    if (inFlight) return;
+    clearWakeTimer();
+    const wait = Math.min(WAKE_QUIET_MS, Math.max(0, newsSince + WAKE_MAX_WAIT_MS - Date.now()));
+    quietTimer = setTimeout(() => void sendWake(), wait);
+  };
+
   const onEndedElsewhere = (answer: EndedAnswer) => {
     if (done || endedByDaemon) return;
     endedByDaemon = answer;
@@ -658,8 +875,9 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
     writeLog(chunk);
     let decoder = decoders.get(mirror);
     if (!decoder) decoders.set(mirror, (decoder = new StringDecoder("utf8")));
-    const matched = tail.push(decoder.write(chunk));
+    const matched = tail.push(decoder.write(chunk), mirror === process.stdout);
     markDirty();
+    if (wakes?.add(tail.takeFresh())) armWake();
     if (matched !== null && !finishing) {
       finishing = { end: tail.matchedBy ?? "until" };
       stopCommand();
@@ -699,7 +917,11 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
   let guardian: ChildProcess | null = null;
   const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: string }>((resolve) => {
     try {
-      child = spawn(argv.command[0], argv.command.slice(1), { stdio: ["ignore", "pipe", "pipe"], detached: true });
+      child = spawn(armed.command[0], armed.command.slice(1), {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+        ...(armed.cwd ? { cwd: armed.cwd } : {}),
+      });
     } catch (err) {
       resolve({ code: null, signal: null, error: err instanceof Error ? err.message : String(err) });
       return;
@@ -723,8 +945,10 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
   clearTimeout(timeout);
   if (killTimer) clearTimeout(killTimer);
   if (flushTimer) clearTimeout(flushTimer);
+  clearWakeTimer();
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.off(s, onSignal);
   const flushed = tail.flush();
+  wakes?.add(tail.takeFresh());
   if (flushed !== null && !finishing) {
     finishing = { end: tail.matchedBy ?? "until" };
   }
@@ -758,6 +982,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
   }
 
   if (!endedByDaemon) {
+    const rest = wakes?.rest(typeof report.last_line === "string" ? report.last_line : null) ?? [];
     // The end is the one report that must land: it is what wakes the
     // agent. Retried while the daemon is away or failing (a stop and start,
     // a crash), for as long as it could still matter: until the daemon
@@ -773,6 +998,7 @@ async function runArmedWatch(argv: Extract<WatchArgv, { mode: "arm" }>): Promise
           ended_at: endedAt,
           tail: tail.text(),
           ...(excerpt ? { excerpt } : {}),
+          ...(rest.length > 0 ? { wakes: rest } : {}),
         });
         if (status === 200) {
           process.stderr.write(`brane watch: ${name} ended (${report.end}${report.exit_code !== undefined && report.exit_code !== null ? ` ${report.exit_code}` : ""}); its line is in ${armed.narrative}\n`);
@@ -818,7 +1044,7 @@ export function formatWatchListing(listing: WatchListing): string {
   else {
     lines.push("Running:");
     for (const w of listing.running) {
-      lines.push(`  ${name(w)}  ${w.narrative}  for ${ago(w.armed_at as number)}  ${w.command}`);
+      lines.push(`  ${name(w)}  ${w.narrative}  for ${ago(w.armed_at as number)}${w.ongoing ? `, ongoing, ${w.wakes} wakes${w.muted_at ? " (muted)" : ""}` : ""}  ${w.command}`);
     }
   }
   if (listing.recent.length > 0) {
@@ -885,7 +1111,12 @@ export const watchCommand = defineCommand({
           return;
         }
         case "arm":
-          process.exit(await runArmedWatch(parsed));
+        case "resume":
+          process.exit(await armAndRun(parsed));
+        case "runner": {
+          const { endpoint, armed } = JSON.parse(readFileSync(0, "utf-8")) as { endpoint: DaemonEndpoint; armed: Armed };
+          process.exit(await runArmedWatch(endpoint, armed));
+        }
       }
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));

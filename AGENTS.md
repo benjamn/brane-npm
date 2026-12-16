@@ -145,7 +145,7 @@ attestation are in [docs/releasing.md](docs/releasing.md).
 | `token` | Daemon bearer tokens (`list [--agents]`: the Devices list, agents' tokens counted unless asked for; `revoke <id> [--cascade]`: sign out one device, and with `--cascade` the devices it added; `rotate`: sign out every web client, keep this shell; revoking a device and rotating wait for Touch ID, see [Presence Check](docs/presence.md#the-gate)) — delegates to `GET /api/tokens`, `POST /api/tokens/:id/revoke` and `POST /api/token/rotate`; from the shell, which holds no token, rotate is one request — see [Token Rotation](docs/token-rotation.md) |
 | `protocol` | Approve the `home` and `fold` protocols agents may follow (`pending`, `approve <path>`, `revoke <path>`); approving waits for Touch ID at this machine — delegates to `GET /api/protocols/pending`, `POST /api/protocols/approve` and `/revoke`; see [Protocols](docs/protocols.md#approval) |
 | `doctor` | Check the install: Node vs `engines`, `tmux`, Tailscale, daemon status, which checkout it runs from and whether this shell can reach it over `daemon.sock`, a leftover `.daemon_token`, then the shipped test suite (`dist/test`) against this install — see [Doctor](docs/doctor.md) |
-| `watch` | Run a command and wake the caller's `listen` when it ends, instead of `sleep`-polling (`--label`, `--until <regex>`, `--fail <regex>`, `--timeout`, `--into <nid>` from the shell; `list`, `stop <id>`, `log <id> [--grep <re>] [-i] [-C n] [--tail n]`, the log cleaned and numbered): one `watch` event in the agent's own narrative, a tool row with the output's tail — delegates to `POST /api/watches`, `GET /api/watches`, `GET /api/watches/:id`, `POST /api/watches/:id/stop`; see [Watch](docs/watch.md) |
+| `watch` | Run a command and wake the caller's `listen` when it ends, instead of `sleep`-polling (`--label`, `--until <regex>`, `--fail <regex>`, `--timeout`, `--into <nid>` from the shell; `--ongoing`: detached, waking on each new line of output; `list`, `stop <id>`, `resume <id>`, `log <id> [--grep <re>] [-i] [-C n] [--tail n]`, the log cleaned and numbered): one `watch` event in the agent's own narrative, a tool row with the output's tail — delegates to `POST /api/watches`, `GET /api/watches`, `GET /api/watches/:id`, `POST /api/watches/:id/stop`; see [Watch](docs/watch.md) |
 
 ## Database
 
@@ -275,7 +275,7 @@ change one of those, read its doc first.
   the Spawn, Revive, Run and Folds APIs; why the CLI is a daemon client; who
   may register which folds.
 - [MCP and the LIVE Loop](docs/mcp.md) (`src/mcp/`, `src/daemon/awaiting.ts`,
-  MCP handlers in `server.ts`): the stdio↔WebSocket bridge, listen wakeup and
+  `src/daemon/bridge-liveness.ts`, MCP handlers in `server.ts`): the stdio↔WebSocket bridge, listen wakeup and
   cancellation, `narrate({ wait: true })`, the LIVE loop tools, narrative
   metadata.
 - [Protocols](docs/protocols.md) (`src/protocols.ts`,
@@ -332,7 +332,8 @@ change one of those, read its doc first.
   `src/daemon/watch-routes.ts`, `src/db/watches.ts`): `brane watch`, so
   an agent waiting on CI or a build `listen`s instead of `sleep`-polling;
   a tool row plus one `watch` event, the per-watch secret, stop over a
-  held request, the daemon's deadline, and what was left for later.
+  held request, the daemon's deadline, `--ongoing` watches that outlive
+  their agent, `lost` and `resume`, and what was left for later.
 
 **Data**
 
@@ -405,7 +406,7 @@ read at runtime).
 - **Terminal resize**: ResizeObserver measures monospace character dimensions, sends cols/rows to tmux
 - **Multitouch keyboard**: refs for synchronous state, React state for visual rendering only
 - **Event cursor**: monotonic `seq` per narrative, `after`/`before`/`tail` parameters on narrate/listen (supports multi-narrative object format)
-- **Hashed tokens, and none for this machine**: the database holds only token hashes; devices get one minted per meld, agents one per session, and `--token` is adopted as a device token. The shell's CLI and MCP bridges hold no token: they present nothing over `daemon.sock`, the only way in for them, and nothing reads or writes `.daemon_token` — see [No local token](docs/token-rotation.md#no-local-token)
+- **Hashed tokens, and none for this machine**: the database holds only token hashes; devices get one minted per meld, agents one per session (`brane daemon start --token` is retired and refused). The shell's CLI and MCP bridges hold no token: they present nothing over `daemon.sock`, the only way in for them, and nothing reads or writes `.daemon_token` — see [No local token](docs/token-rotation.md#no-local-token)
 - **Atomic daemon claim**: SQLite `BEGIN EXCLUSIVE` transaction ensures singleton daemon
 - **IP filtering**: TCP-level socket filtering before HTTP processing
 - **Version tracking**: daemon and CLI version compatibility checks

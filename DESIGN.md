@@ -384,8 +384,8 @@ resolves to absolute paths when returning events to agents.
   agent's bridge binds only as its own narrative, and narration into
   another arrives as an `agent_signal`
 - A `human_signal`'s `source` is stamped from the authenticated token
-  (`web` for a device, `local` for this account), never taken from the
-  request, and an agent's token cannot send one
+  (`web` for a device), never taken from the request; an agent's token
+  cannot send one, and neither can this account's tokenless shell
 - **Not built yet:** telling two humans apart. Signals are not tied to
   the device token that sent them. See SECURITY.md, "Who a signal is from"
 

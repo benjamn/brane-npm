@@ -294,11 +294,28 @@ describe("a caller's namespaces", () => {
 });
 
 describe("protocol descriptions", () => {
-  it("uses frontmatter's description, else the first prose line after frontmatter", () => {
+  it("uses frontmatter's description, else the opening prose after frontmatter", () => {
     assert.equal(describeProtocol("---\ntitle: x\ndescription: \"Ship it\"\n---\n# deploy\n\nBody.\n", "deploy"), "Ship it");
     assert.equal(describeProtocol("---\ntitle: x\n---\n# deploy\n\nBody line.\n", "deploy"), "Body line.");
     assert.equal(describeProtocol("# deploy\n\nPlain.\n", "deploy"), "Plain.");
     assert.equal(describeProtocol("# only a heading\n", "deploy"), "deploy");
+  });
+
+  it("joins a hard-wrapped paragraph and keeps its first sentence whole", () => {
+    // /idle's opening, which the first-line rule cut off at "and the".
+    assert.equal(
+      describeProtocol("# /idle\n\nLicense to stop listening: the operator says the work is done, and the\nagent may fall idle. Then it waits.\n", "idle"),
+      "License to stop listening: the operator says the work is done, and the agent may fall idle.",
+    );
+    // A stop inside a word, or before a lowercase word, ends nothing.
+    assert.equal(
+      describeProtocol("# fly\n\nRunning daemons on Fly.io machines, e.g. one per\nproject.\n**Experimental.** It needs a tailnet.\n", "fly"),
+      "Running daemons on Fly.io machines, e.g. one per project.",
+    );
+    // A sentence ending in code or emphasis, then one opening with it.
+    assert.equal(describeProtocol("`/rrr` puts code on `main`. `fetch` first.\n", "rrr"), "`/rrr` puts code on `main`.");
+    // A paragraph with no sentence break is kept whole, up to the blank line.
+    assert.equal(describeProtocol("# x\n\nOne line\nwrapped\n\nNext paragraph.\n", "x"), "One line wrapped");
   });
 
   it("a protocol's frontmatter is not in what read_protocol returns", () => {

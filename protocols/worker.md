@@ -15,6 +15,7 @@ the task calls for them; `list_protocols` is always current.
 | Protocol | When |
 |----------|------|
 | /LIVE_loop | Always — the loop itself |
+| /help | Listing the protocols available here, or explaining one |
 | /memory | Searching narrative history, loading context from other narratives |
 | /payloads | Receiving or sending files and images over the loop |
 | /review | Reading and critiquing a proposed change, usually a PR |

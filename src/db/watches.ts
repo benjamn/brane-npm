@@ -10,7 +10,8 @@
  * - **a `tool_uses` row** in the arming narrative, which is what the app
  *   shows: a long-running tool call whose output is a bounded, rolling tail;
  * - **one `watch` event** in that narrative when it ends, which is what
- *   wakes the agent.
+ *   wakes the agent. An ongoing watch (`--ongoing`) also writes one each
+ *   time its output says something new, up to a cap.
  *
  * The credential is a secret minted at arming and stored here by hash only.
  * It is good for this one watch while it runs (its output, its end, and
@@ -54,6 +55,32 @@ export interface WatchRow {
   event_seq: number | null;
   /** The lines a failed watch's event quotes, as JSON (`WatchExcerpt`). */
   excerpt: string | null;
+  /** 1 for `--ongoing`: new output wakes the agent and the watch runs on. */
+  ongoing: number;
+  /** Where the command runs, so `resume` can run it there again. */
+  cwd: string | null;
+  /** How many mid-run events it has written: also the number of the last
+   *  batch accepted, which is what makes a retried report harmless. */
+  wakes: number;
+  /** The last line it woke on, so a resumed watch stays quiet until its
+   *  output says something else. */
+  last_woke: string | null;
+  /** When it passed its cap on wakes; only its end wakes after that. */
+  muted_at: number | null;
+  /** The ended watch this one carries on from (`brane watch resume`). */
+  resumed_from: number | null;
+}
+
+/** New output from an ongoing watch, as its process reports it. `batch`
+ *  counts up from 1 and is kept across retries, so a report whose answer
+ *  was lost is not written twice. `dropped` is how many earlier lines of
+ *  the batch were left out. */
+export interface WatchWake {
+  batch: number;
+  lines: ExcerptLine[];
+  dropped: number;
+  /** The batch's last line, for `last_woke`. */
+  last: string;
 }
 
 /** One quoted line of output, with its line number in the log (what
@@ -124,16 +151,32 @@ export function looksLikeError(line: string): boolean {
  * - `stopped`: `brane watch stop`, by the arming agent or the operator.
  * - `interrupted`: the watch's own process was told to stop (the harness
  *   killed the background job, or ^C).
- * - `error`: the command could not be started. */
-export type WatchEndKind = "exit" | "until" | "fail" | "timeout" | "stopped" | "interrupted" | "error";
+ * - `error`: the command could not be started.
+ * - `lost`: the watch's process went away without a word (`kill -9`, a
+ *   crash, a reboot): the line it holds open to the daemon dropped and did
+ *   not come back. Only the daemon writes it. */
+export type WatchEndKind = "exit" | "until" | "fail" | "timeout" | "stopped" | "interrupted" | "error" | "lost";
 
-export const WATCH_END_KINDS: readonly WatchEndKind[] = ["exit", "until", "fail", "timeout", "stopped", "interrupted", "error"];
+export const WATCH_END_KINDS: readonly WatchEndKind[] = ["exit", "until", "fail", "timeout", "stopped", "interrupted", "error", "lost"];
 
 /** One hour: ordinary CI runs pass 30 minutes. A default protects every
  *  agent, where a rule protects only the ones that remember it. */
 export const DEFAULT_WATCH_TIMEOUT_MS = 60 * 60 * 1000;
 /** A week. Past that a watch is a service, not a wait. */
 export const MAX_WATCH_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
+/** An ongoing watch's default: it is armed to outlast its agent, and what
+ *  bounds its cost is the cap on wakes, not its life. */
+export const DEFAULT_ONGOING_TIMEOUT_MS = MAX_WATCH_TIMEOUT_MS;
+/** How many times an hour an ongoing watch may wake its agent. Past it the
+ *  watch is muted for good: each wake re-reads the agent's whole context. */
+export const DEFAULT_MAX_WAKES_PER_HOUR = 20;
+/** The most lines one wake quotes; the log has the rest. */
+export const WAKE_LINES = 10;
+/** How much of a line decides whether the next one repeats it. */
+export const WAKE_COMPARE_CHARS = 2_000;
+/** How long a watch's process may be out of touch before its watch is
+ *  `lost`: long enough for a daemon restart, which it re-dials after. */
+export const WATCH_LOST_GRACE_MS = 60_000;
 /** How many watches one narrative may have running at once. */
 export const DEFAULT_MAX_RUNNING_WATCHES = 8;
 /** How long past its deadline the daemon waits for the watch's own process
@@ -188,6 +231,10 @@ export interface ArmWatchOpts {
   until?: string | null;
   fail?: string | null;
   timeoutMs?: number;
+  ongoing?: boolean;
+  cwd?: string | null;
+  resumedFrom?: number | null;
+  lastWoke?: string | null;
   /** Where the full output is written: `<logDir>/<id>.log`. */
   logDir: string;
   maxRunning?: number;
@@ -202,8 +249,9 @@ export function validateArm(opts: {
   until?: unknown;
   fail?: unknown;
   timeoutMs?: unknown;
+  ongoing?: unknown;
 }):
-  | { command: string[]; label: string | null; until: string | null; fail: string | null; timeoutMs: number }
+  | { command: string[]; label: string | null; until: string | null; fail: string | null; timeoutMs: number; ongoing: boolean }
   | { error: string } {
   const { command } = opts;
   if (!Array.isArray(command) || command.length === 0 || !command.every((a) => typeof a === "string")) {
@@ -225,7 +273,9 @@ export function validateArm(opts: {
   if (typeof until === "object" && until !== null) return until;
   const fail = validRegex("fail", opts.fail);
   if (typeof fail === "object" && fail !== null) return fail;
-  let timeoutMs = DEFAULT_WATCH_TIMEOUT_MS;
+  if (opts.ongoing !== undefined && typeof opts.ongoing !== "boolean") return { error: "ongoing must be true or false" };
+  const ongoing = opts.ongoing === true;
+  let timeoutMs = ongoing ? DEFAULT_ONGOING_TIMEOUT_MS : DEFAULT_WATCH_TIMEOUT_MS;
   if (opts.timeoutMs !== undefined && opts.timeoutMs !== null) {
     if (typeof opts.timeoutMs !== "number" || !Number.isInteger(opts.timeoutMs) || opts.timeoutMs <= 0) {
       return { error: "timeout_ms must be a positive integer" };
@@ -233,7 +283,7 @@ export function validateArm(opts: {
     if (opts.timeoutMs > MAX_WATCH_TIMEOUT_MS) return { error: "timeout is longer than a week" };
     timeoutMs = opts.timeoutMs;
   }
-  return { command: command as string[], label, until, fail, timeoutMs };
+  return { command: command as string[], label, until, fail, timeoutMs, ongoing };
 }
 
 /** `--until` or `--fail` as arming sends it: absent, or a regex that
@@ -273,8 +323,8 @@ export function armWatch(
     }
     const info = db
       .prepare(
-        `INSERT INTO watches (narrative_id, armed_by, label, command, until_re, fail_re, timeout_ms, secret_hash, armed_at, deadline_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO watches (narrative_id, armed_by, label, command, until_re, fail_re, timeout_ms, secret_hash, armed_at, deadline_at, ongoing, cwd, resumed_from, last_woke)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         opts.narrativeId,
@@ -287,6 +337,10 @@ export function armWatch(
         hashWatchSecret(secret),
         now,
         now + timeoutMs,
+        opts.ongoing ? 1 : 0,
+        opts.cwd ?? null,
+        opts.resumedFrom ?? null,
+        opts.lastWoke ?? null,
       );
     const id = Number(info.lastInsertRowid);
     db.prepare("UPDATE watches SET log_path = ? WHERE id = ?").run(join(opts.logDir, `${id}.log`), id);
@@ -347,6 +401,34 @@ export function endWatch(db: Database.Database, id: number, end: WatchEnd): Watc
   return info.changes === 1 ? readWatch(db, id) : null;
 }
 
+/** Record a wake: its batch number, and the line it ended on. */
+export function noteWake(db: Database.Database, id: number, batch: number, last: string): void {
+  db.prepare("UPDATE watches SET wakes = ?, last_woke = ? WHERE id = ?").run(batch, last.slice(0, WAKE_COMPARE_CHARS), id);
+}
+
+export function muteWatch(db: Database.Database, id: number, now: number): void {
+  db.prepare("UPDATE watches SET muted_at = ? WHERE id = ? AND muted_at IS NULL").run(now, id);
+}
+
+/** The watch that carried on from this one, if any did. */
+export function resumedAs(db: Database.Database, id: number): number | null {
+  const row = db.prepare("SELECT id FROM watches WHERE resumed_from = ? ORDER BY id DESC LIMIT 1").get(id) as { id: number } | undefined;
+  return row?.id ?? null;
+}
+
+/** Watches that were cut off rather than finished (`lost`, `interrupted`)
+ *  and that nothing has carried on from: what an agent coming back may want
+ *  to resume. Newest first, and only this week's. */
+export function resumableWatches(db: Database.Database, nid: string, now = Date.now()): WatchRow[] {
+  return db
+    .prepare(
+      `SELECT * FROM watches w WHERE end_kind IN ('lost', 'interrupted') AND (narrative_id = ? OR armed_by = ?) AND ended_at > ?
+         AND NOT EXISTS (SELECT 1 FROM watches r WHERE r.resumed_from = w.id)
+       ORDER BY id DESC LIMIT 8`,
+    )
+    .all(nid, nid, now - MAX_WATCH_TIMEOUT_MS) as WatchRow[];
+}
+
 export function setWatchEventSeq(db: Database.Database, id: number, seq: number): void {
   db.prepare("UPDATE watches SET event_seq = ? WHERE id = ?").run(seq, id);
 }
@@ -386,6 +468,9 @@ export function watchSummary(row: WatchRow): Record<string, unknown> {
     deadline_at: row.deadline_at,
     ...(row.until_re ? { until: row.until_re } : {}),
     ...(row.fail_re ? { fail: row.fail_re } : {}),
+    ...(row.ongoing ? { ongoing: true, wakes: row.wakes } : {}),
+    ...(row.muted_at !== null ? { muted_at: row.muted_at } : {}),
+    ...(row.resumed_from !== null ? { resumed_from: row.resumed_from } : {}),
     ...(row.log_path ? { log: row.log_path } : {}),
     ...(row.ended_at !== null
       ? {
@@ -399,21 +484,58 @@ export function watchSummary(row: WatchRow): Record<string, unknown> {
   };
 }
 
+/** One line as a watch's process sent it, clipped; null if malformed. */
+function quotableLine(v: unknown): ExcerptLine | null {
+  if (typeof v !== "object" || v === null) return null;
+  const { n, text, repeat } = v as Record<string, unknown>;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || typeof text !== "string") return null;
+  return {
+    n,
+    text: clipLine(text, EXCERPT_LINE_CHARS),
+    ...(typeof repeat === "number" && Number.isInteger(repeat) && repeat > 1 ? { repeat } : {}),
+  };
+}
+
+/** A wake as a watch's process sent it, checked and cut to its bounds, or
+ *  null if malformed. */
+export function validateWake(raw: unknown): WatchWake | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { batch, lines, dropped, last } = raw as Record<string, unknown>;
+  if (typeof batch !== "number" || !Number.isInteger(batch) || batch < 1) return null;
+  if (!Array.isArray(lines) || lines.length === 0 || typeof last !== "string") return null;
+  const kept = lines.slice(-WAKE_LINES).map(quotableLine);
+  if (kept.some((l) => l === null)) return null;
+  const before = typeof dropped === "number" && Number.isInteger(dropped) && dropped > 0 ? dropped : 0;
+  return { batch, lines: kept as ExcerptLine[], dropped: before + (lines.length - kept.length), last };
+}
+
+/** What an ongoing watch writes mid-run: the new line, or a block of them. */
+export function watchWakeText(row: WatchRow, wake: WatchWake): string {
+  const name = watchName(row);
+  if (wake.lines.length === 1 && wake.dropped === 0) return `${name}: ${codeSpan(wake.lines[0].text)}`;
+  const more = wake.dropped > 0 ? `\n${wake.dropped} earlier not shown; more: ${codeSpan(`brane watch log ${row.id}`)}` : "";
+  return `${name}: ${wake.lines.length + wake.dropped} new lines\n${quoteBlock({ first: null, last: wake.lines })}${more}`;
+}
+
+/** What it writes instead, once, on passing its cap. */
+export function watchMutedText(row: WatchRow, cap: number): string {
+  return (
+    `${watchName(row)} is muted: it woke you ${cap} times within an hour. It runs on, and its end will still wake you. ` +
+    `Read it with ${codeSpan(`brane watch log ${row.id}`)}, or stop it with ${codeSpan(`brane watch stop ${row.id}`)}`
+  );
+}
+
+/** `watch 7 (ci)`. */
+export function watchName(row: Pick<WatchRow, "id" | "label">): string {
+  return `watch ${row.id}${row.label ? ` (${row.label})` : ""}`;
+}
+
 /** An excerpt as a watch's process sent it, checked and cut to what one
  *  may hold: at most `EXCERPT_LINES` lines, each clipped as `last_line`
  *  is. Null for anything malformed or empty; an excerpt is a courtesy, and
  *  a bad one never costs the watch its end. */
 export function validateExcerpt(raw: unknown): WatchExcerpt | null {
-  const line = (v: unknown): ExcerptLine | null => {
-    if (typeof v !== "object" || v === null) return null;
-    const { n, text, repeat } = v as Record<string, unknown>;
-    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || typeof text !== "string") return null;
-    return {
-      n,
-      text: clipLine(text, EXCERPT_LINE_CHARS),
-      ...(typeof repeat === "number" && Number.isInteger(repeat) && repeat > 1 ? { repeat } : {}),
-    };
-  };
+  const line = quotableLine;
   if (typeof raw !== "object" || raw === null) return null;
   const { lines, first_error, log_stopped_at } = raw as Record<string, unknown>;
   const kept = Array.isArray(lines) ? lines.slice(-EXCERPT_LINES).map(line) : [];
@@ -448,6 +570,7 @@ export function watchFailed(row: Pick<WatchRow, "end_kind" | "exit_code">): bool
     case "fail":
     case "timeout":
     case "interrupted":
+    case "lost":
       return true;
     default:
       return false;
@@ -509,7 +632,7 @@ export function clipTail(tail: string): string {
   return nl >= 0 && nl < cut.length - 1 ? cut.slice(nl + 1) : cut;
 }
 
-/** `12m 3s`, `1h 2m`, `850ms`. */
+/** `12m 3s`, `1h 2m`, `3d 4h`, `850ms`. */
 export function formatElapsed(ms: number): string {
   if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
   const s = Math.round(ms / 1000);
@@ -517,6 +640,7 @@ export function formatElapsed(ms: number): string {
   const m = Math.floor(s / 60);
   if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`;
   const h = Math.floor(m / 60);
+  if (h >= 48) return h % 24 ? `${Math.floor(h / 24)}d ${h % 24}h` : `${h / 24}d`;
   return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
 }
 
@@ -538,7 +662,7 @@ function byWhom(by: string | null): string {
 /** Which watch, and how it ended after how long: `watch 7 (ci) exited 1
  *  after 12m`. */
 export function watchHeadline(row: WatchRow): string {
-  const name = `watch ${row.id}${row.label ? ` (${row.label})` : ""}`;
+  const name = watchName(row);
   const elapsed = formatElapsed((row.ended_at ?? row.armed_at) - row.armed_at);
   let what: string;
   switch (row.end_kind) {
@@ -564,6 +688,9 @@ export function watchHeadline(row: WatchRow): string {
       break;
     case "interrupted":
       what = `was interrupted${row.signal ? ` (${row.signal})` : ""} after ${elapsed}`;
+      break;
+    case "lost":
+      what = `was lost after ${elapsed}: its process went away without reporting. To run it again: ${codeSpan(`brane watch resume ${row.id}`)}`;
       break;
     case "error":
       what = "could not start";
@@ -626,6 +753,8 @@ export function watchToolUseInput(row: WatchRow): { name: string; input: Record<
       ...(row.until_re ? { until: row.until_re } : {}),
       ...(row.fail_re ? { fail: row.fail_re } : {}),
       timeout_ms: row.timeout_ms,
+      ...(row.ongoing ? { ongoing: true } : {}),
+      ...(row.resumed_from !== null ? { resumed_from: row.resumed_from } : {}),
       ...(row.log_path ? { log: row.log_path } : {}),
       ...(row.armed_by !== row.narrative_id ? { armed_by: row.armed_by } : {}),
     },

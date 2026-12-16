@@ -5,27 +5,35 @@
  * so any token holder could write the operator's kind of event under any
  * label, and an agent's token could post "web" signals into any narrative.
  *
- * A signal is the operator speaking. A device token is the operator's
- * delegate (the app), and this account over `daemon.sock` is the operator's
- * shell; an agent token is neither. An agent that wants to speak into
- * another narrative narrates into it, which the daemon records as an
+ * A signal is the operator speaking, and only a device token speaks for the
+ * operator: the app's, whose melding from this machine waits on a presence
+ * prompt no process can answer (docs/presence.md). This account over
+ * `daemon.sock` cannot send one. Every agent runs as
+ * this account and can reach the socket without its token, so a `local`
+ * signal would be one `curl` away from any of them, and nothing has ever
+ * sent one (the shell has no `signal` verb). An agent that wants to speak
+ * into another narrative narrates into it, which the daemon records as an
  * `agent_signal` stamped with the agent's own narrative.
  */
 
 import type { TokenRecord } from "./token-ring.js";
 import type { Proof } from "./verification-gate.js";
 
-/** The `source` stamped on a signal sent with each kind of token. "web" is
+/** The `source` stamped on a signal, which only a device can send. "web" is
  *  what the app always sent, so existing bubbles and new ones read alike. */
-export const SIGNAL_SOURCES = { device: "web", local: "local" } as const;
+export const SIGNAL_SOURCES = { device: "web" } as const;
 
 export const AGENT_SIGNAL_REFUSAL =
   "An agent's token cannot send a human_signal; narrate into the narrative instead (it arrives as an agent_signal)";
 
+export const LOCAL_SIGNAL_REFUSAL =
+  "This account's shell cannot send a human_signal over daemon.sock, since every agent can reach it too; the operator speaks from a melded device (the app)";
+
 /** The source to stamp, or the refusal to send. */
 export function signalStanding(record: Pick<TokenRecord, "kind">): { source: string } | { refused: string } {
   if (record.kind === "agent") return { refused: AGENT_SIGNAL_REFUSAL };
-  return { source: SIGNAL_SOURCES[record.kind] };
+  if (record.kind === "local") return { refused: LOCAL_SIGNAL_REFUSAL };
+  return { source: SIGNAL_SOURCES.device };
 }
 
 /** What a signal request may set on its event: everything but who it is

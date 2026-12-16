@@ -17,9 +17,10 @@
  *   else, so a stop reaches the process without polling and without the
  *   daemon ever signalling a pid that may since have been reused.
  *
- * The daemon also keeps every running watch's deadline, so a watch whose
- * process died with its pane still ends, as a timeout, and still wakes its
- * agent.
+ * The daemon also keeps every running watch's deadline, and notices when a
+ * watch's process has gone: the request it holds open drops and is not
+ * dialled again within `WATCH_LOST_GRACE_MS`. Either way the watch still
+ * ends, and still wakes its agent.
  */
 
 import type Database from "better-sqlite3";
@@ -27,6 +28,16 @@ import { appendEvent, type NarrativeEvent } from "../db/events.js";
 import { recordToolUse, type ToolUseRow } from "../db/tool-uses.js";
 import {
   armWatch,
+  muteWatch,
+  noteWake,
+  resumedAs,
+  validateWake,
+  watchArgv,
+  watchMutedText,
+  watchWakeText,
+  DEFAULT_MAX_WAKES_PER_HOUR,
+  WATCH_LOST_GRACE_MS,
+  type WatchWake,
   clipTail,
   endWatch,
   readWatch,
@@ -47,6 +58,7 @@ import {
   watchToolUseStatus,
   WATCH_DEADLINE_GRACE_MS,
   WATCH_END_KINDS,
+  type ArmWatchOpts,
   type WatchEnd,
   type WatchEndKind,
   type WatchRow,
@@ -81,6 +93,11 @@ export interface WatchHubDeps {
    *  takes effect without a restart. */
   enabled(): boolean;
   maxRunning(): number;
+  /** `watch.max_wakes_per_hour`: the cap past which an ongoing watch is
+   *  muted. */
+  maxWakesPerHour?(): number;
+  /** `WATCH_LOST_GRACE_MS`, shorter in tests. */
+  lostGraceMs?: number;
   now?(): number;
 }
 
@@ -94,8 +111,11 @@ function narrativeExists(db: Database.Database, nid: string): boolean {
 }
 
 export class WatchHub {
-  private holds = new Map<number, Set<(answer: WatchEndedAnswer) => void>>();
+  private holds = new Map<number, Set<(answer: RouteAnswer) => void>>();
   private timers = new Map<number, NodeJS.Timeout>();
+  /** Running watches whose process holds no line open just now. */
+  private closed = false;
+  private lostTimers = new Map<number, NodeJS.Timeout>();
 
   constructor(
     private db: Database.Database,
@@ -109,14 +129,59 @@ export class WatchHub {
   /** Schedule the deadline of every running watch, ending at once any whose
    *  deadline passed while the daemon was down. Called at startup. */
   start(): void {
-    for (const row of runningWatches(this.db)) this.schedule(row);
+    for (const row of runningWatches(this.db)) {
+      this.schedule(row);
+      // Its process re-dials within seconds if it outlived the daemon's
+      // restart; after a reboot there is nobody to.
+      this.outOfTouch(row.id);
+    }
   }
 
-  /** Clear every timer (shutdown, and tests). Holds are left to their
-   *  sockets, which close with the server. */
+  /** Shutdown, and tests: clear every timer, and answer every held line
+   *  with a 503, which sends its process to dial the next daemon. Left
+   *  open, a held request keeps this daemon from exiting, and its process
+   *  attached to a daemon that is on its way out. */
   close(): void {
+    this.closed = true;
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
+    for (const t of this.lostTimers.values()) clearTimeout(t);
+    this.lostTimers.clear();
+    const holds = [...this.holds.values()];
+    this.holds.clear();
+    for (const set of holds) for (const cb of set) cb({ status: 503, body: { error: "The daemon is shutting down" } });
+  }
+
+  /** A watch's process holds no line open: unless it dials again within the
+   *  grace, the watch is `lost`. */
+  private outOfTouch(id: number): void {
+    if (this.lostTimers.has(id)) return;
+    const grace = this.deps.lostGraceMs ?? WATCH_LOST_GRACE_MS;
+    const since = this.now();
+    const wait = (): void => {
+      const due = Date.now() + grace;
+      const timer = setTimeout(() => {
+        this.lostTimers.delete(id);
+        // Fired long after it was due: this machine was asleep, and so was
+        // the watch's process. Give it the whole grace again, awake.
+        if (Date.now() - due > 10_000) return wait();
+        try {
+          this.finish(id, { kind: "lost", by: "daemon", now: since });
+        } catch (err) {
+          console.error(`[watch] ${id}: recording that it was lost failed, retrying: ${err}`);
+          wait();
+        }
+      }, grace);
+      timer.unref?.();
+      this.lostTimers.set(id, timer);
+    };
+    wait();
+  }
+
+  private inTouch(id: number): void {
+    const timer = this.lostTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.lostTimers.delete(id);
   }
 
   private schedule(row: WatchRow, retryInMs?: number): void {
@@ -143,12 +208,14 @@ export class WatchHub {
   arm(caller: WatchCaller, body: Record<string, unknown>): RouteAnswer {
     if (caller.kind === "device") return { status: 403, body: { error: WATCH_DEVICE_REFUSAL } };
     if (!this.deps.enabled()) return { status: 403, body: { error: WATCH_DISABLED } };
+    if (body.resume !== undefined) return this.resume(caller, body.resume);
     const valid = validateArm({
       command: body.command,
       label: body.label,
       until: body.until,
       fail: body.fail,
       timeoutMs: body.timeout_ms,
+      ongoing: body.ongoing,
     });
     if ("error" in valid) return { status: 400, body: { error: valid.error } };
 
@@ -180,7 +247,7 @@ export class WatchHub {
     }
     if (!narrativeExists(this.db, narrativeId)) return { status: 404, body: { error: `No narrative ${narrativeId}` } };
 
-    const armed = armWatch(this.db, {
+    return this.begin({
       narrativeId,
       armedBy,
       command: valid.command,
@@ -188,6 +255,47 @@ export class WatchHub {
       until: valid.until,
       fail: valid.fail,
       timeoutMs: valid.timeoutMs,
+      ongoing: valid.ongoing,
+      cwd: typeof body.cwd === "string" && body.cwd.startsWith("/") && body.cwd.length <= 4096 ? body.cwd : null,
+    });
+  }
+
+  /** `brane watch resume <id>`: a new watch with an ended one's command,
+   *  directory and options. An ongoing one also starts from the line the
+   *  old one last woke on, so it wakes at once if the output has changed
+   *  since and stays quiet if it has not. It stays its arming agent's,
+   *  whoever resumes it. */
+  private resume(caller: WatchCaller, rawId: unknown): RouteAnswer {
+    if (typeof rawId !== "number" || !Number.isInteger(rawId)) return { status: 400, body: { error: "resume must be a watch id" } };
+    const old = readWatch(this.db, rawId);
+    if (!old) return { status: 404, body: { error: `No watch ${rawId}` } };
+    if (caller.kind === "agent" && old.armed_by !== caller.ownerNid) {
+      return { status: 403, body: { error: "That watch was not armed by this narrative; an agent may resume only its own" } };
+    }
+    if (old.ended_at === null) return { status: 409, body: { error: `watch ${old.id} is still running` } };
+    const successor = resumedAs(this.db, old.id);
+    if (successor !== null) return { status: 409, body: { error: `watch ${old.id} was already resumed, as watch ${successor}` } };
+    return this.begin({
+      narrativeId: old.narrative_id,
+      armedBy: old.armed_by,
+      command: watchArgv(old),
+      label: old.label,
+      until: old.until_re,
+      fail: old.fail_re,
+      timeoutMs: old.timeout_ms,
+      ongoing: old.ongoing === 1,
+      cwd: old.cwd,
+      resumedFrom: old.id,
+      lastWoke: old.last_woke,
+    });
+  }
+
+  /** Write a watch that has been checked, and answer with what its process
+   *  needs to run it. */
+  private begin(opts: Omit<ArmWatchOpts, "logDir" | "maxRunning" | "now">): RouteAnswer {
+    const { narrativeId, armedBy } = opts;
+    const armed = armWatch(this.db, {
+      ...opts,
       logDir: this.deps.logDir,
       maxRunning: this.deps.maxRunning(),
       now: this.now(),
@@ -196,6 +304,7 @@ export class WatchHub {
     const { row, secret } = armed;
     this.writeRow(row, null);
     this.schedule(row);
+    this.outOfTouch(row.id);
     console.log(`[watch] ${row.id} armed by ${armedBy} in ${narrativeId}: ${watchSummary(row).command}`);
     return {
       status: 200,
@@ -206,6 +315,13 @@ export class WatchHub {
         log: row.log_path,
         deadline_at: row.deadline_at,
         timeout_ms: row.timeout_ms,
+        command: watchArgv(row),
+        ...(row.label ? { label: row.label } : {}),
+        ...(row.until_re ? { until: row.until_re } : {}),
+        ...(row.fail_re ? { fail: row.fail_re } : {}),
+        ...(row.cwd ? { cwd: row.cwd } : {}),
+        ...(row.ongoing ? { ongoing: true } : {}),
+        ...(row.last_woke !== null ? { last_woke: row.last_woke } : {}),
       },
     };
   }
@@ -268,13 +384,74 @@ export class WatchHub {
     return { status: 200, body: { ok: true } };
   }
 
+  /** `POST /api/watches/:id/wake`, from an ongoing watch's process: new
+   *  output, written as a `watch` event while the watch runs on. */
+  wake(id: number, secret: string, body: Record<string, unknown>): RouteAnswer {
+    const row = runningWatchBySecret(this.db, id, secret);
+    if (!row) return this.lateOrRefused(id, secret);
+    if (!row.ongoing) return { status: 400, body: { error: "Only a watch armed with --ongoing wakes before it ends" } };
+    const wake = validateWake(body);
+    if (!wake) return { status: 400, body: { error: "a wake is { batch, lines: [{ n, text }], last, dropped? }" } };
+    let event: NarrativeEvent | null;
+    try {
+      event = this.db.transaction(() => this.appendWake(id, wake))();
+    } catch (err) {
+      console.error(`[watch] ${id}: recording its output failed: ${err}`);
+      return { status: 500, body: { error: "Could not record the wake; report it again" } };
+    }
+    if (event) this.announce(row, event);
+    return { status: 200, body: { ok: true, muted: readWatch(this.db, id)!.muted_at !== null } };
+  }
+
+  /** Inside a transaction: one wake's event, or the notice that the watch is
+   *  now muted. Null when there is nothing to write: the batch is one
+   *  already written (its answer was lost and the process sent it again),
+   *  or the watch is muted. */
+  private appendWake(id: number, wake: WatchWake): NarrativeEvent | null {
+    const row = readWatch(this.db, id)!;
+    if (wake.batch <= row.wakes || row.muted_at !== null) return null;
+    const source = watchSource(id);
+    const cap = this.deps.maxWakesPerHour?.() ?? DEFAULT_MAX_WAKES_PER_HOUR;
+    const { n } = this.db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE narrative_id = ? AND type = 'watch' AND source = ? AND time > ?")
+      .get(row.narrative_id, source, Date.now() - 3_600_000) as { n: number };
+    const muted = n >= cap;
+    if (muted) muteWatch(this.db, id, this.now());
+    else noteWake(this.db, id, wake.batch, wake.last);
+    return appendEvent(this.db, row.narrative_id, "watch", {
+      content: muted ? watchMutedText(row, cap) : watchWakeText(row, wake),
+      source,
+      meta: {
+        watch: {
+          id,
+          ...(row.label ? { label: row.label } : {}),
+          ongoing: true,
+          ...(muted ? { muted: true } : { wake: wake.batch, lines: wake.lines, ...(wake.dropped ? { dropped: wake.dropped } : {}) }),
+          ...(row.log_path ? { log: row.log_path } : {}),
+          armed_by: row.armed_by,
+        },
+      } as Record<string, unknown>,
+    });
+  }
+
+  /** Wake whoever listens, after the commit: what wakes must never undo it.
+   *  A listen that misses this finds the event on the 500 ms poller. */
+  private announce(row: WatchRow, event: NarrativeEvent): void {
+    try {
+      this.deps.announce(row.narrative_id, event, watchSource(row.id));
+    } catch (err) {
+      console.error(`[watch] ${row.id}: waking ${row.narrative_id} failed: ${err}`);
+    }
+  }
+
   /** `POST /api/watches/:id/finish`, from the watch's process. */
   report(id: number, secret: string, body: Record<string, unknown>): RouteAnswer {
     const row = runningWatchBySecret(this.db, id, secret);
     if (!row) return this.lateOrRefused(id, secret);
     const kind = body.end;
-    // `stopped` is the daemon's to write: it is who stopped it.
-    if (typeof kind !== "string" || kind === "stopped" || !(WATCH_END_KINDS as readonly string[]).includes(kind)) {
+    // `stopped` and `lost` are the daemon's to write: it stopped the watch,
+    // or it is the one left to say the process is gone.
+    if (typeof kind !== "string" || kind === "stopped" || kind === "lost" || !(WATCH_END_KINDS as readonly string[]).includes(kind)) {
       return { status: 400, body: { error: "end must be one of exit, until, fail, timeout, interrupted, error" } };
     }
     // A failure verdict only a `--fail` the watch was armed with can give.
@@ -284,6 +461,11 @@ export class WatchHub {
     const lastLine = typeof body.last_line === "string" && body.last_line !== "" ? body.last_line : null;
     const tail = typeof body.tail === "string" ? clipTail(body.tail) : undefined;
     const excerpt = validateExcerpt(body.excerpt);
+    // New output an ongoing watch had not reported yet when it ended:
+    // written with the end, in order, so nothing is lost between them.
+    const wakes = row.ongoing && Array.isArray(body.wakes)
+      ? body.wakes.slice(-2).map(validateWake).filter((w): w is WatchWake => w !== null)
+      : [];
     // When the command ended, by the process's clock (this machine's): a
     // report that waited out a daemon restart still says how long the
     // command ran, not how long the daemon was away. Kept between arming
@@ -295,7 +477,7 @@ export class WatchHub {
         : now;
     let ended: WatchRow | null;
     try {
-      ended = this.finish(id, { kind: kind as WatchEndKind, exitCode, signal, lastLine, excerpt, now: endedAt }, tail);
+      ended = this.finish(id, { kind: kind as WatchEndKind, exitCode, signal, lastLine, excerpt, now: endedAt }, tail, wakes);
     } catch (err) {
       // Nothing was written; a 5xx tells the process to report again.
       console.error(`[watch] ${id}: recording its end failed: ${err}`);
@@ -321,11 +503,16 @@ export class WatchHub {
       set = new Set();
       this.holds.set(id, set);
     }
-    const cb = (answer: WatchEndedAnswer) => respond({ status: 200, body: answer });
+    const cb = respond;
     set.add(cb);
+    this.inTouch(id);
     return () => {
       set!.delete(cb);
-      if (set!.size === 0 && this.holds.get(id) === set) this.holds.delete(id);
+      if (set!.size === 0 && this.holds.get(id) === set) {
+        this.holds.delete(id);
+        // Not while shutting down: the socket closes because the daemon is.
+        if (!this.closed && readWatch(this.db, id)?.ended_at === null) this.outOfTouch(id);
+      }
     };
   }
 
@@ -368,11 +555,12 @@ export class WatchHub {
    *  ended. The end, the row and the event are one transaction: a watch is
    *  never ended without the event that wakes its agent. Throws, having
    *  written nothing, if any of them fails. */
-  private finish(id: number, end: WatchEnd, tail?: string): WatchRow | null {
+  private finish(id: number, end: WatchEnd, tail?: string, wakes: readonly WatchWake[] = []): WatchRow | null {
     const source = watchSource(id);
     const written = this.db.transaction(() => {
       const ended = endWatch(this.db, id, { ...end, now: end.now ?? this.now() });
       if (!ended) return null;
+      const before = wakes.map((w) => this.appendWake(id, w)).filter((e): e is NarrativeEvent => e !== null);
       // The row first, so an agent woken by the event finds it final.
       const toolUse = this.recordRow(ended, tail);
       const quoted = quotedLines(ended);
@@ -397,10 +585,11 @@ export class WatchHub {
         } as Record<string, unknown>,
       });
       setWatchEventSeq(this.db, id, event.seq);
-      return { toolUse, event };
+      return { toolUse, events: [...before, event], event };
     })();
     if (!written) return null;
-    const { toolUse, event } = written;
+    const { toolUse, events, event } = written;
+    this.inTouch(id);
     const timer = this.timers.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -413,18 +602,12 @@ export class WatchHub {
     } catch (err) {
       console.error(`[watch] ${id}: pushing its row failed: ${err}`);
     }
-    try {
-      this.deps.announce(final.narrative_id, event, source);
-    } catch (err) {
-      // The event is written; a listen that missed this wake finds it on the
-      // 500 ms poller, so the end still stands and the hold is still answered.
-      console.error(`[watch] ${id}: waking ${final.narrative_id} failed: ${err}`);
-    }
+    for (const e of events) this.announce(final, e);
     console.log(`[watch] ${id} ended (${final.end_kind}) in ${final.narrative_id}:${event.seq}`);
     const holds = this.holds.get(id);
     if (holds) {
       this.holds.delete(id);
-      const answer: WatchEndedAnswer = { ended: true, end: final.end_kind, by: final.ended_by };
+      const answer: RouteAnswer = { status: 200, body: { ended: true, end: final.end_kind, by: final.ended_by } satisfies WatchEndedAnswer };
       for (const cb of holds) cb(answer);
     }
     return final;

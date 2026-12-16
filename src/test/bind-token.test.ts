@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createTestDb } from "./helpers.js";
+import { hashToken } from "../daemon/token-ring.js";
 import { adoptBindTokens, mintAgentToken, settleAgentLaunch, verifyAgentToken } from "../db/tokens.js";
 import { braneTmuxEnv, ensureBindToken, buildGooseExtensionArg } from "../commands/spawn.js";
 
@@ -70,7 +71,8 @@ describe("ensureBindToken", () => {
     insert(db, "claude-alpha", null);
     const old = ensureBindToken(db, "claude-alpha");
     const fresh = mintAgentToken(db, "claude-alpha", Date.now(), undefined, false);
-    settleAgentLaunch(db, "claude-alpha", fresh, true);
+    const oldId = liveAgentTokenIdOf(db, old);
+    assert.deepEqual(settleAgentLaunch(db, "claude-alpha", fresh, true), [oldId], "the caller closes what the old session left connected");
     assert.equal(verifyAgentToken(db, "claude-alpha", old), false);
     assert.ok(verifyAgentToken(db, "claude-alpha", fresh));
   });
@@ -84,6 +86,10 @@ describe("ensureBindToken", () => {
     assert.equal(verifyAgentToken(db, "claude-alpha", "existing-token"), false);
   });
 });
+
+function liveAgentTokenIdOf(db: ReturnType<typeof createTestDb>, token: string): string {
+  return (db.prepare("SELECT id FROM tokens WHERE hash = ?").get(hashToken(token)) as { id: string }).id;
+}
 
 describe("buildGooseExtensionArg", () => {
   it("carries the bind secret inline in the goose extension env", () => {

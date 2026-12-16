@@ -27,6 +27,7 @@ import {
   tokenFileStanding,
 } from "../db/tokens.js";
 import { TokenRing, hashToken, ROTATED_LEGACY_LABEL } from "../daemon/token-ring.js";
+import { retiredTokenFlag, TOKEN_FLAG_RETIRED } from "../commands/daemon.js";
 
 function setup() {
   const db = createTestDb();
@@ -88,7 +89,7 @@ describe("bootstrapTokens", () => {
     assert.equal(existsSync(tokenFile), false);
   });
 
-  it("never re-adopts a revoked token, from a stale file or a stale --token", () => {
+  it("never re-adopts a revoked token from a stale file", () => {
     const { db, tokenFile, mint } = setup();
     writeFileSync(tokenFile, "legacy\n");
     bootstrapTokens(db, { tokenFile, mint });
@@ -97,7 +98,7 @@ describe("bootstrapTokens", () => {
     store.revoke([legacy.id], 1);
 
     writeFileSync(tokenFile, "legacy\n");
-    const boot = bootstrapTokens(db, { tokenFile, configured: "legacy", mint });
+    const boot = bootstrapTokens(db, { tokenFile, mint });
 
     assert.deepEqual(boot.adopted, []);
     assert.equal(new TokenRing(store, mint).authenticate("legacy").ok, false);
@@ -105,13 +106,11 @@ describe("bootstrapTokens", () => {
     assert.equal(readFileSync(tokenFile, "utf-8"), "", "and the stale file is emptied again");
   });
 
-  it("adopts a configured --token as a device", () => {
-    const { db, tokenFile, mint } = setup();
-    const boot = bootstrapTokens(db, { tokenFile, configured: "from-flag", mint });
-    assert.deepEqual(boot.adopted, ["configured with --token"]);
-    const a = new TokenRing(new DbTokenStore(db), mint).authenticate("from-flag");
-    assert.ok(a.ok);
-    assert.equal(a.record.kind, "device");
+  it("no longer takes a token from the command line: `daemon start --token` is refused", () => {
+    assert.equal(retiredTokenFlag(["--foreground", "--token", "x"]), TOKEN_FLAG_RETIRED);
+    assert.equal(retiredTokenFlag(["--token=x"]), TOKEN_FLAG_RETIRED);
+    assert.equal(retiredTokenFlag(["--foreground", "--port", "1234"]), null);
+    assert.match(TOKEN_FLAG_RETIRED, /BRANE_DEVICE_TOKEN_SHA256/);
   });
 });
 
@@ -317,9 +316,10 @@ describe("adopted tokens are marked by origin, not by label", () => {
     assert.notEqual(legacyTokenWarning(db), null);
   });
 
-  it("warns for a --token too, which older daemons logged the same way", () => {
+  it("warns for a --token an older daemon adopted, which it logged the same way", () => {
     const { db, tokenFile, mint } = setup();
-    bootstrapTokens(db, { tokenFile, configured: "from-flag", mint });
+    bootstrapTokens(db, { tokenFile, mint });
+    new DbTokenStore(db).adopt(hashToken("from-flag"), "device", "configured with --token", 0);
     assert.notEqual(legacyTokenWarning(db), null);
   });
 });

@@ -179,9 +179,10 @@ Less obvious than it looks:
   (or whatever `--send` runs) can hand that daemon a hash of its own
   making, no brane involved. A device token is never prompted, whoever holds it,
   so a local process that minted itself one before the gate existed skips
-  it; so does one that restarts the daemon with `--token` or
-  `BRANE_DEVICE_TOKEN_SHA256` set, which adopt a device token at startup. Check the Devices list for devices added by "this machine" or by an
-  agent that you did not add.
+  it; so does one that restarts the daemon with
+  `BRANE_DEVICE_TOKEN_SHA256` set, which adopts a device token at startup
+  (`--token` did the same, and is retired). Check the Devices list for
+  devices added by "this machine" or by an agent that you did not add.
 
 ## Results
 

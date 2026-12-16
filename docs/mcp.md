@@ -12,6 +12,54 @@ When `brane spawn` creates an agent session, it sets `BRANE_NARRATIVE_ID` as a t
 
 **A bridge that can't prove a narrative dials only on its first tool call.** Every dial by a bridge without both `BRANE_NARRATIVE_ID` and `BRANE_NARRATIVE_SECRET` ends in a freshly minted `external-*` narrative: either the bridge claims no narrative, or its claim is refused as `secret_absent` (`resolveMcpBind`). Such a bridge answers `initialize` and `tools/list` itself and connects when the first `tools/call` arrives, so an MCP client that starts and never uses brane leaves no narrative behind. This matters because brane writes Codex's MCP config into the global `~/.codex/config.toml`. Every Codex process on the machine then starts a bridge, each subagent session included, and when bridges dialed at startup each of those left a one-event external behind (claude-g7b4qxpm:3). The change doesn't let a subagent into its parent's narrative: one that does call a brane tool gets an external of its own. A spawned agent's bridge holds both variables and still connects at startup. `src/test/mcp-bridge-lazy-dial.test.ts` pins all three cases.
 
+### Whose Session Is Over
+
+**A spawned agent is live as long as its tmux session, whatever bridges are
+connected.** The daemon used to ask tmux only when a narrative's *last*
+bridge closed. But a process the agent's harness leaves behind inherits the
+agent's environment, identity and secret included, and can start a bridge of
+its own. Claude Code does this when a session is exited with its background
+jobs kept: it starts a service with a spare Claude process, whose `brane mcp`
+connects as the agent. The exited agent then looked live for as long as the
+spare ran (claude-b6tlke46:55, :57). `src/daemon/bridge-liveness.ts` now
+decides it three ways:
+
+- **Every bridge close asks tmux**, and asks again after 1, 5 and 30 s: an
+  exiting agent closes its bridge a moment before its pane is gone. When the
+  session is gone, the narrative is marked `ended` and the bridges left
+  behind are closed.
+- **A bridge that dials as an agent whose session is gone is turned away.**
+  It is accepted and then closed with 4401, because a bridge retries a
+  refused upgrade forever and stops on that code. The close reason is `agent
+  session ended`, so its tools say that and not that the token was revoked.
+- **A revive closes the bridges of the session it replaces**
+  (`settleAgentLaunch` returns the token rows it revoked), with a reason of
+  their own. A token is checked only when a bridge dials, so revoking it was
+  not enough.
+
+"Gone" means the right tmux server said so. Any failure other than `no
+server running` (no tmux, a timeout, a socket file swept from `/tmp` under a
+running server) is `unknown`, and cuts nobody off. Nor is another server's
+answer enough: after such a sweep, the next spawn starts a second server at
+the same path, which knows none of the first one's sessions, all still
+running. So each narrative keeps the pid of the server its session was last
+seen on (`tmux_server_pid`), and while that process runs, only its own answer
+counts (claude-9mblxjpo:6). If that server has exited, so has the session,
+whether or not tmux can answer. A revive clears the pid, since the new session
+may be on another server. After a sweep, an agent that exits while others keep
+its old server running stays `active`: nothing can ask that server. The pid is a column, not memory, because a daemon
+restart is when every bridge dials again. A session already stranded before
+its server was first recorded is not recognized.
+
+Externals have no tmux session and end with their last bridge, as before.
+The decision is pinned by `src/test/bridge-liveness.test.ts`. Its wiring in
+`server.ts` is not: no test fails if those calls are removed, so check a
+change there against a sandbox daemon.
+
+What it doesn't catch: a session that ends while no bridge closes with it
+(the agent's own bridge had died earlier, and only a leftover remains). That
+waits for a terminal viewer, a revive or a daemon restart to notice.
+
 ### Listen Wakeup
 
 **The caller's own words never interrupt its waiting.** `checkForEvents`

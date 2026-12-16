@@ -59,6 +59,10 @@ after an empty read waits, and that is what the license covers.
 
 ## Idle is not listening
 
+Leave ongoing watches running when you go idle (a PR's, say). What they
+write waits in your log, costing nothing, where the operator can read it
+and decide whether it is worth waking you.
+
 An idle agent makes no brane calls. A parked `listen` — one your
 harness holds in the background and resumes you on when it returns —
 is not idle: it is the ordinary loop on a harness where waiting is

@@ -10,6 +10,12 @@
  *  else (1006 above all) is a network blip and reconnects as before. */
 export const WS_CLOSE_TOKEN_ROTATED = 4401;
 
+/** The reasons sent with that code to a bridge whose token nobody revoked by
+ *  hand, so its tools can say what happened: its agent's tmux session is gone
+ *  (src/daemon/bridge-liveness.ts), or a revive replaced that session. */
+export const SESSION_ENDED_REASON = "agent session ended";
+export const SESSION_REPLACED_REASON = "agent session replaced by a revive";
+
 export function isSignedOutClose(code: number | undefined): boolean {
   return code === WS_CLOSE_TOKEN_ROTATED;
 }

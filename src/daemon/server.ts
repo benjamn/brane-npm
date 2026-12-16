@@ -53,6 +53,7 @@ import {
 } from "../codex-tool-log.js";
 import { randomBase36 } from "../ids.js";
 import { getBraneDir, getBraneId, getPayloadsDir, getTokenFilePath, fromPortablePath, toPortablePath, claimDaemon } from "../db/schema.js";
+import { PACKAGE_ROOT, readPackageVersion } from "../package-version.js";
 import { HANDOFF_ENV, LAUNCH_ENV, SPAWNED_ENV, VIA_ENV, originFromEnv, recordOrigin, restartPort, restartRefusal, startupRefusal, successorArgs } from "./lifecycle.js";
 import { listProtocols, loadProtocolLibrary, protocolNamespaces, readProtocol, type NamespaceDir, type ProtocolLibrary } from "../protocols.js";
 import { protocolSourceLabel } from "../shared/protocol-names.js";
@@ -62,7 +63,7 @@ import { TokenRing, type AuthResult, type TokenRecord } from "./token-ring.js";
 import { signalEventFields, signalStanding } from "./signal-source.js";
 import { AGENT_LOOPBACK_REFUSAL, AGENT_REVIVE_REFUSAL, agentRefusal, agentReviveRefusal } from "./agent-scope.js";
 import { WatchHub, parseWatchId } from "./watch-routes.js";
-import { DEFAULT_MAX_RUNNING_WATCHES, runningWatches, watchSummary } from "../db/watches.js";
+import { DEFAULT_MAX_RUNNING_WATCHES, DEFAULT_MAX_WAKES_PER_HOUR, resumableWatches, runningWatches, watchSummary } from "../db/watches.js";
 import {
   FREE_CONTROL_MESSAGES,
   FREE_TERMINAL_MESSAGES,
@@ -74,6 +75,8 @@ import {
 } from "./verification-gate.js";
 import { archiveRefusal } from "./archive-gate.js";
 import { DbTokenStore, bootstrapTokens, legacyTokenWarning, parseTokenHashes, liveAgentTokenId, mintAgentToken, recordLauncher, settleAgentLaunch, verifyAgentToken } from "../db/tokens.js";
+import { BridgeLiveness } from "./bridge-liveness.js";
+import { SESSION_ENDED_REASON, SESSION_REPLACED_REASON, WS_CLOSE_TOKEN_ROTATED } from "../shared/token-rotation.js";
 import { closeSocketsOf, forgetSelfRoute, listTokensRoute, socketOwners, retireTokens } from "./token-routes.js";
 import { getConfig, resolveAppHost } from "../commands/config.js";
 import { ownCertWarning, parsePublicUrl, proxyHoldsTailnetPort, relyingPartyFor } from "../public-url.js";
@@ -412,10 +415,16 @@ export function reviveNarrative(
     }
     launched = true;
   } finally {
-    settleAgentLaunch(db, nid, bindToken, launched);
+    // A bridge still connected under the old token belongs to the session this
+    // one replaces. The daemon checks a token only when a bridge dials, so
+    // revoking it alone would leave that bridge bound as this agent.
+    const replaced = settleAgentLaunch(db, nid, bindToken, launched);
+    if (replaced.length > 0) _closeSocketsOf?.(replaced);
   }
 
-  db.prepare("UPDATE narratives SET status = 'active' WHERE id = ?").run(nid);
+  // The new session may be on another tmux server than the last one; its first
+  // bridge records which (bridge-liveness.ts).
+  db.prepare("UPDATE narratives SET status = 'active', tmux_server_pid = NULL WHERE id = ?").run(nid);
   // The launch runs under a daemon-minted id — record it so the row tracks the
   // session the pane is actually running (the old id names the dead
   // predecessor, or a still-live original in the fork case).
@@ -447,7 +456,6 @@ export function reviveNarrative(
 export interface DaemonConfig {
   port: number;
   db: Database.Database;
-  token?: string;
   bind?: string; // explicit bind address (overrides auto-detection)
 }
 
@@ -1072,6 +1080,9 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     db.close();
     process.exit(1);
   }
+  // The version this process loaded, read once: the files on disk can move
+  // under it (src/package-version.ts).
+  const version = readPackageVersion(PACKAGE_ROOT);
   // Where this daemon came from, read off the environment it inherited, so
   // `brane daemon status` can say (src/daemon/lifecycle.ts). A successor
   // started in place inherits its predecessor's environment, and so its
@@ -1084,6 +1095,7 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     at: new Date().toISOString(),
     ...(Number.isFinite(handoffFrom) ? { handoff_from: handoffFrom } : {}),
     ...(process.argv[1] ? { script: realpathOr(process.argv[1]) } : {}),
+    ...(version ? { version } : {}),
   });
   for (const name of LAUNCH_ENV) delete process.env[name];
 
@@ -1095,7 +1107,6 @@ export async function startServer(config: DaemonConfig): Promise<void> {
   try {
     boot = bootstrapTokens(db, {
       tokenFile,
-      configured: config.token,
       configuredHashes: remoteTokenHashes,
       liveSessions: liveTmuxSessions(),
     });
@@ -1320,8 +1331,29 @@ export async function startServer(config: DaemonConfig): Promise<void> {
   });
   _serverDb = db;
   _serverControlClients = controlClients;
+  _closeSocketsOf = (ids) => {
+    const closed = closeSocketsOf(viewerSockets, ids, SESSION_REPLACED_REASON);
+    if (closed > 0) console.log(`[mcp-ws] revive closed ${closed} bridge(s) of the previous session`);
+  };
   const mcpWss = new WebSocketServer({ noServer: true });
   const mcpClients = new Set<McpBridgeClient>();
+  const bridgeLiveness = new BridgeLiveness({
+    spawned: (nid) => {
+      const row = db.prepare("SELECT role FROM narratives WHERE id = ?").get(nid) as { role: string | null } | undefined;
+      return row !== undefined && row.role !== "external";
+    },
+    serverOf: (nid) =>
+      (db.prepare("SELECT tmux_server_pid AS pid FROM narratives WHERE id = ?").get(nid) as { pid: number | null } | undefined)?.pid ?? null,
+    rememberServer: (nid, pid) => void db.prepare("UPDATE narratives SET tmux_server_pid = ? WHERE id = ?").run(pid, nid),
+    onGone: (nid) => {
+      const ended = db.prepare("UPDATE narratives SET status = 'ended' WHERE id = ? AND status != 'ended'").run(nid);
+      if (ended.changes > 0) broadcastStatus(controlClients, nid, "ended");
+      const leftover = [...mcpClients].filter((c) => c.narrativeId === nid && c.ws.readyState === WebSocket.OPEN);
+      if (leftover.length === 0) return;
+      console.log(`[mcp-ws] ${nid}'s tmux session is gone; closing ${leftover.length} bridge(s) it left behind`);
+      for (const c of leftover) c.ws.close(WS_CLOSE_TOKEN_ROTATED, SESSION_ENDED_REASON);
+    },
+  });
   const terminalWss = new WebSocketServer({ noServer: true });
 
   // Immediate notification for pending MCP listen calls
@@ -1529,6 +1561,8 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     logDir: join(getBraneDir(), "watches"),
     enabled: () => getConfig("watch.enabled", db) !== "false",
     maxRunning: () => numericConfig(getConfig("watch.max_running", db), DEFAULT_MAX_RUNNING_WATCHES, "watch.max_running"),
+    maxWakesPerHour: () =>
+      numericConfig(getConfig("watch.max_wakes_per_hour", db), DEFAULT_MAX_WAKES_PER_HOUR, "watch.max_wakes_per_hour"),
   });
   watches.start();
 
@@ -1680,13 +1714,14 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     // The watch's own process (src/daemon/watch-routes.ts). Before the
     // bearer check, like the hook ingest above: it presents the secret its
     // watch was armed with, which the token ring never sees, so it opens
-    // these three routes for one watch and nothing else. Loopback only, as an
+    // these four routes for one watch and nothing else. Loopback only, as an
     // agent's token is: the process runs on this machine.
     // Route: POST /api/watches/:id/output — the rolling tail of its output.
+    // Route: POST /api/watches/:id/wake — new output from an ongoing watch.
     // Route: POST /api/watches/:id/finish — how it ended; writes the event.
     // Route: GET /api/watches/:id/hold — answered when someone else ends it.
     {
-      const m = path.match(/^\/api\/watches\/([^/]+)\/(output|finish|hold)$/);
+      const m = path.match(/^\/api\/watches\/([^/]+)\/(output|wake|finish|hold)$/);
       if (m) {
         const id = parseWatchId(m[1]);
         const secret = req.headers["x-brane-watch-secret"];
@@ -1722,7 +1757,10 @@ export async function startServer(config: DaemonConfig): Promise<void> {
               return;
             }
             const b = body as Record<string, unknown>;
-            sendAnswer(res, m[2] === "output" ? watches.output(id, secret, b) : watches.report(id, secret, b));
+            sendAnswer(
+              res,
+              m[2] === "output" ? watches.output(id, secret, b) : m[2] === "wake" ? watches.wake(id, secret, b) : watches.report(id, secret, b),
+            );
           })
           .catch((err) => {
             if (!res.headersSent) sendJson(res, 400, { error: String(err) });
@@ -1830,6 +1868,9 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         username: osUserInfo().username,
         pid: process.pid,
         port: actualPort,
+        // The full version this daemon's package.json named at startup: what
+        // its install claims to be, not proof of the code (src/package-version.ts).
+        version,
         uptime_ms: Math.floor(process.uptime() * 1000),
         tls: serializeCertStatus(certMgr.getStatus()),
         keep_awake: keepAwake.getStatus(),
@@ -3569,8 +3610,17 @@ export async function startServer(config: DaemonConfig): Promise<void> {
           }
           const ownNid = auth.record.ownerNid;
           mcpWss.handleUpgrade(req, socket, head, (ws) => {
+            // Accepted only to be closed with a code that stops the bridge
+            // redialing; a refused upgrade would have it retry forever.
+            if (bridgeLiveness.refuses(ownNid)) {
+              console.log(`[mcp-ws] bridge dialed as ${ownNid}, whose tmux session is gone; closed`);
+              ws.close(WS_CLOSE_TOKEN_ROTATED, SESSION_ENDED_REASON);
+              return;
+            }
             trackViewerSocket(ws, socketOwners("mcp", auth.record));
             handleMcpBridgeSocket(ws, db, braneId, mcpClients, controlClients, ownNid, listenWaiters, settleOwnCall, crushToolSampler, copilotToolSampler, codexToolSampler, notifyListenWaiters, recordEventMentions, agentSession, awaiting);
+            // After the handler's own close listener, which unbinds it.
+            ws.once("close", () => bridgeLiveness.bridgeClosed(ownNid));
           });
           return;
         }
@@ -3611,8 +3661,14 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         // closes it — the device, or the agent.
         const agentRow = liveAgentTokenId(db, effectiveNid);
         mcpWss.handleUpgrade(req, socket, head, (ws) => {
+          if (bridgeLiveness.refuses(effectiveNid)) {
+            console.log(`[mcp-ws] bridge dialed as ${effectiveNid}, whose tmux session is gone; closed`);
+            ws.close(WS_CLOSE_TOKEN_ROTATED, SESSION_ENDED_REASON);
+            return;
+          }
           trackViewerSocket(ws, socketOwners("mcp", auth.record, agentRow));
           handleMcpBridgeSocket(ws, db, braneId, mcpClients, controlClients, effectiveNid, listenWaiters, settleOwnCall, crushToolSampler, copilotToolSampler, codexToolSampler, notifyListenWaiters, recordEventMentions, agentSession, awaiting, bind.secret);
+          ws.once("close", () => bridgeLiveness.bridgeClosed(effectiveNid));
         });
       } catch (err) {
         console.error(`[mcp-ws] upgrade failed for nid=${nid}:`, err);
@@ -3960,6 +4016,10 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     certMgr.stop();
     if (tailscaleProbeTimer) clearTimeout(tailscaleProbeTimer);
     sleeper.stop();
+    // Before the sockets go: a watch whose held line closes because the
+    // daemon is leaving has not lost its process.
+    watches.close();
+    bridgeLiveness.close();
     clearInterval(controlPoller);
     clearInterval(verificationSwitchTicker);
     clearInterval(mcpPoller);
@@ -5841,9 +5901,9 @@ function handleMcpBridgeSocket(
   const boundNid = narrativeId;
 
   const agentRow = db
-    .prepare("SELECT agent_type, agent_session_id, fold_path, created_at FROM narratives WHERE id = ?")
+    .prepare("SELECT agent_type, role, agent_session_id, fold_path, created_at FROM narratives WHERE id = ?")
     .get(boundNid) as
-    | { agent_type?: string; agent_session_id?: string | null; fold_path?: string; created_at?: number }
+    | { agent_type?: string; role?: string; agent_session_id?: string | null; fold_path?: string; created_at?: number }
     | undefined;
   const client: McpBridgeClient = {
     ws,
@@ -5968,15 +6028,11 @@ function handleMcpBridgeSocket(
     lingerCostSampling(boundNid);
     // MCP disconnect ≠ tmux dead. The agent may have exited its LIVE loop,
     // context-compacted, or crashed inside the REPL while tmux stays alive
-    // and revivable. Only flip to `ended` if the tmux session is actually gone.
-    // Keyed to boundNid so a rejected/rebound intruder's disconnect can never
-    // flip the real narrative to `ended`.
-    let tmuxAlive = false;
-    try {
-      execFileSync(resolveTmux(), ["has-session", "-t", boundNid], { stdio: "ignore" });
-      tmuxAlive = true;
-    } catch {}
-    if (!tmuxAlive) {
+    // and revivable. So a spawned agent's end is BridgeLiveness's call, made
+    // after this listener; only an external, which has no tmux session, ends
+    // with its last bridge. Keyed to boundNid so a rejected/rebound intruder's
+    // disconnect can never flip the real narrative to `ended`.
+    if (agentRow?.role === "external") {
       db.prepare("UPDATE narratives SET status = 'ended' WHERE id = ?").run(boundNid);
       broadcastStatus(controlClients, boundNid, "ended");
     }
@@ -6254,6 +6310,13 @@ export function whoamiResult(
     | undefined;
   const recent = allMentions(db, narrativeId, mentionReceiptLimit(db), braneId);
   const owed = pendingMentions(db, narrativeId, mentionReceiptLimit(db), braneId);
+  const cutOff = resumableWatches(db, narrativeId).map((w) => ({
+    id: w.id,
+    ...(w.label ? { label: w.label } : {}),
+    command: watchSummary(w).command,
+    end: w.end_kind,
+    resume: `brane watch resume ${w.id}`,
+  }));
   const running = runningWatches(db, narrativeId).map((w) => {
     const summary = watchSummary(w);
     return {
@@ -6261,6 +6324,7 @@ export function whoamiResult(
       ...(w.label ? { label: w.label } : {}),
       command: summary.command,
       running_since: new Date(w.armed_at).toISOString(),
+      ...(w.ongoing ? { ongoing: true } : {}),
       ...(w.narrative_id !== narrativeId ? { narrative: w.narrative_id } : {}),
     };
   });
@@ -6280,6 +6344,9 @@ export function whoamiResult(
     // A running watch is a row, not an event, so an agent that compacts and
     // re-reads its tail would not know it had armed one (docs/watch.md).
     ...(running.length > 0 && { watches: running }),
+    // Ones cut off by a crash, a reboot or a closed pane, that nothing has
+    // picked up since.
+    ...(cutOff.length > 0 && { watches_resumable: cutOff }),
   };
 }
 
@@ -7656,6 +7723,8 @@ function sendToolError(ws: WebSocket, callId: string, error: string): void {
 // narrative status when a tmux session dies (especially for utility/run narratives).
 let _serverDb: Database.Database | null = null;
 let _serverControlClients: Set<ControlClient> | null = null;
+// Closes the sockets opened under these token rows, for reviveNarrative.
+let _closeSocketsOf: ((tokenIds: string[]) => void) | null = null;
 
 // Shared capture loop per narrative — one tmux capture-pane interval fans
 // out frames to all subscribed clients, regardless of how many are connected.

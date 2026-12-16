@@ -55,3 +55,21 @@ export function protocolLinks(
     },
   });
 }
+
+/** The protocol names a parsed tree links, each once, in order of first
+ *  appearance: what `protocolLinks` turned into links, read back off the tree
+ *  rather than found again by a second scanner. The composer uses it to note
+ *  which `/commands` a sent signal used (`noteProtocolUse`). */
+export function linkedProtocols(tree: any, hrefFor: (name: string) => string = braneProtocolUrl): string[] {
+  const prefix = hrefFor("");
+  const found = new Set<string>();
+  const walk = (node: any) => {
+    if (node.type === "link" && typeof node.url === "string" && node.url.startsWith(prefix)) {
+      found.add(node.url.slice(prefix.length));
+      return;
+    }
+    if (Array.isArray(node.children)) for (const child of node.children) walk(child);
+  };
+  walk(tree);
+  return [...found];
+}

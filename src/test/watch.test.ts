@@ -21,12 +21,15 @@ import {
   EXCERPT_LINE_CHARS,
   looksLikeError,
   MAX_WATCH_TAIL_BYTES,
+  MAX_WATCH_TIMEOUT_MS,
+  resumableWatches,
+  WAKE_LINES,
   WATCH_DEADLINE_GRACE_MS,
   type WatchRow,
 } from "../db/watches.js";
 import { WatchHub, parseWatchId, WATCH_DEVICE_REFUSAL, type WatchCaller } from "../daemon/watch-routes.js";
 import { spawn } from "node:child_process";
-import { OutputTail, displayLine, formatWatchListing, parseTimeout, parseWatchArgv, renderWatchLog, spawnGuardian } from "../commands/watch.js";
+import { OutputTail, WakeQueue, displayLine, formatWatchListing, parseTimeout, parseWatchArgv, renderWatchLog, spawnGuardian } from "../commands/watch.js";
 import { bypassesCittyHelp } from "../cli-args.js";
 import { startMcpListen, wakeListenWaiters, whoamiResult, type McpBridgeClient } from "../daemon/server.js";
 
@@ -40,7 +43,7 @@ const T0 = 1_800_000_000_000;
 const AGENT = "claude-watch001";
 const OTHER = "claude-other001";
 
-function setup(opts: { now?: () => number; enabled?: boolean; maxRunning?: number } = {}) {
+function setup(opts: { now?: () => number; enabled?: boolean; maxRunning?: number; maxWakes?: number; lostGraceMs?: number } = {}) {
   const db = createTestDb();
   for (const id of [AGENT, OTHER]) {
     db.prepare(
@@ -56,6 +59,8 @@ function setup(opts: { now?: () => number; enabled?: boolean; maxRunning?: numbe
     logDir: "/home/u/.brane/watches",
     enabled: () => opts.enabled ?? true,
     maxRunning: () => opts.maxRunning ?? 8,
+    maxWakesPerHour: () => opts.maxWakes ?? 20,
+    ...(opts.lostGraceMs !== undefined ? { lostGraceMs: opts.lostGraceMs } : {}),
     now: opts.now ?? (() => T0),
   });
   return { db, hub, pushed, announced };
@@ -87,7 +92,11 @@ describe("validateArm", () => {
       until: null,
       fail: null,
       timeoutMs: DEFAULT_WATCH_TIMEOUT_MS,
+      ongoing: false,
     });
+    const ongoing = validateArm({ command: ["x"], ongoing: true }) as { timeoutMs: number; ongoing: boolean };
+    assert.deepEqual([ongoing.ongoing, ongoing.timeoutMs], [true, MAX_WATCH_TIMEOUT_MS]);
+    assert.ok("error" in validateArm({ command: ["x"], ongoing: "yes" }));
   });
 
   it("checks the regex, the timeout and the label", () => {
@@ -395,12 +404,211 @@ describe("an older database", () => {
     assert.ok((db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === "fail_re"));
   });
 
+  it("gains the --ongoing and resume columns", () => {
+    const db = createTestDb();
+    const added = ["ongoing", "cwd", "wakes", "last_woke", "muted_at", "resumed_from"];
+    for (const c of added) db.exec(`ALTER TABLE watches DROP COLUMN ${c}`);
+    applyMigrations(db);
+    const now = (db.pragma("table_info(watches)") as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(added.every((c) => now.includes(c)), now.join());
+  });
+
   it("gains the excerpt column", () => {
     const db = createTestDb();
     db.exec("ALTER TABLE watches DROP COLUMN excerpt");
     assert.ok(!(db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === "excerpt"));
     applyMigrations(db);
     assert.ok((db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === "excerpt"));
+  });
+});
+
+describe("--ongoing: waking mid-run", () => {
+  const line = (n: number, text: string) => ({ n, text });
+  const wake = (batch: number, ...texts: string[]) => ({ batch, lines: texts.map((t, i) => line(i + 1, t)), last: texts.at(-1)! });
+
+  it("writes an event and runs on; a batch sent twice is written once", () => {
+    const { db, hub, announced } = setup();
+    const { id, secret } = arm(hub, agent, { ongoing: true, label: "pr" });
+    assert.deepEqual(hub.wake(id, secret, wake(1, "OPEN checks=SUCCESS")), { status: 200, body: { ok: true, muted: false } });
+    assert.equal(hub.wake(id, secret, wake(1, "OPEN checks=SUCCESS")).status, 200);
+    assert.deepEqual(eventsOf(db, AGENT).map((e) => [e.type, e.source, e.content]), [
+      ["watch", `watch:${id}`, `watch ${id} (pr): \`OPEN checks=SUCCESS\``],
+    ]);
+    assert.equal(announced.length, 1);
+    const row = readWatch(db, id)!;
+    assert.deepEqual([row.ended_at, row.wakes, row.last_woke], [null, 1, "OPEN checks=SUCCESS"]);
+    hub.wake(id, secret, { ...wake(2, "a", "b"), dropped: 3 });
+    assert.equal(
+      eventsOf(db, AGENT)[1].content,
+      `watch ${id} (pr): 5 new lines\n\`\`\`\n1: a\n2: b\n\`\`\`\n3 earlier not shown; more: \`brane watch log ${id}\``,
+    );
+    hub.close();
+  });
+
+  it("is refused to a one-shot watch, a wrong secret, a malformed body, and once ended", () => {
+    const { db, hub } = setup();
+    const once = arm(hub);
+    assert.equal(hub.wake(once.id, once.secret, wake(1, "x")).status, 400);
+    const { id, secret } = arm(hub, agent, { ongoing: true });
+    assert.equal(hub.wake(id, once.secret, wake(1, "x")).status, 403);
+    for (const bad of [{}, { batch: 0, lines: [line(1, "x")], last: "x" }, { batch: 1, lines: [], last: "x" }, { batch: 1, lines: ["x"], last: "x" }]) {
+      assert.equal(hub.wake(id, secret, bad).status, 400, JSON.stringify(bad));
+    }
+    hub.stop(agent, id);
+    assert.equal(hub.wake(id, secret, wake(1, "x")).status, 410);
+    assert.equal(eventsOf(db, AGENT).length, 1);
+    hub.close();
+  });
+
+  it("is muted past its cap, says so once, and its end still wakes", () => {
+    const { db, hub } = setup({ maxWakes: 2 });
+    const { id, secret } = arm(hub, agent, { ongoing: true });
+    for (let b = 1; b <= 5; b++) hub.wake(id, secret, wake(b, `line ${b}`));
+    assert.equal((hub.wake(id, secret, wake(6, "x")).body as { muted: boolean }).muted, true);
+    const texts = eventsOf(db, AGENT).map((e) => e.content!);
+    assert.equal(texts.length, 3);
+    assert.match(texts[2], /is muted: it woke you 2 times within an hour/);
+    hub.report(id, secret, { end: "exit", exit_code: 0 });
+    assert.match(eventsOf(db, AGENT).at(-1)!.content!, /exited 0/);
+    hub.close();
+  });
+
+  it("output not yet reported is written with the end, before it, and only once", () => {
+    const { db, hub, announced } = setup();
+    const { id, secret } = arm(hub, agent, { ongoing: true });
+    hub.wake(id, secret, wake(1, "one"));
+    hub.report(id, secret, { end: "exit", exit_code: 0, wakes: [wake(1, "one"), wake(2, "two")] });
+    assert.deepEqual(
+      eventsOf(db, AGENT).map((e) => e.content!.replace(/^watch \d+ \(ci\):? /, "").slice(0, 8)),
+      ["`one`", "`two`", "exited 0"],
+    );
+    assert.equal(announced.length, 3);
+    hub.close();
+  });
+});
+
+describe("WakeQueue: what is news", () => {
+  const lines = (...texts: string[]) => texts.map((text, i) => ({ n: i + 1, text }));
+
+  it("a repeated line is none, and a resumed watch starts from the line it last woke on", () => {
+    const q = new WakeQueue("open");
+    assert.equal(q.add(lines("open", "open")), false);
+    assert.equal(q.next(), null);
+    assert.equal(q.add(lines("open", "merged", "merged")), true);
+    assert.deepEqual(q.next()!.lines.map((l) => l.text), ["merged"]);
+  });
+
+  it("keeps an unanswered batch as it was while more arrives", () => {
+    const q = new WakeQueue();
+    q.add(lines("a"));
+    const first = structuredClone(q.next()!);
+    q.add(lines("b"));
+    assert.deepEqual(q.next(), first);
+    q.accepted(false);
+    assert.deepEqual([q.next()!.batch, q.next()!.last], [2, "b"]);
+  });
+
+  it("keeps the last lines of a burst and counts the rest", () => {
+    const q = new WakeQueue();
+    q.add(lines(...Array.from({ length: WAKE_LINES + 5 }, (_, i) => `l${i}`)));
+    const w = q.next()!;
+    assert.deepEqual([w.lines.length, w.dropped, w.lines[0].text], [WAKE_LINES, 5, "l5"]);
+  });
+
+  it("at the end, hands over what is left, less the line the end quotes", () => {
+    const q = new WakeQueue();
+    q.add(lines("a"));
+    q.next();
+    q.add(lines("b", "MERGED"));
+    assert.deepEqual(q.rest("MERGED").map((w) => [w.batch, w.lines.map((l) => l.text)]), [[1, ["a"]], [2, ["b"]]]);
+  });
+
+  it("only stdout's lines are news", () => {
+    const t = new OutputTail();
+    t.push("out\n", true);
+    t.push("err\n");
+    assert.deepEqual(t.takeFresh(), [{ n: 1, text: "out" }]);
+    assert.deepEqual(t.takeFresh(), []);
+  });
+});
+
+describe("a watch whose process went away", () => {
+  const settle = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+
+  it("is lost once its line has been down for the grace", async () => {
+    const { db, hub } = setup({ lostGraceMs: 10 });
+    const { id, secret } = arm(hub);
+    const withdraw = hub.hold(id, secret, () => {})!;
+    await settle();
+    assert.equal(readWatch(db, id)!.ended_at, null);
+    withdraw();
+    await settle();
+    const row = readWatch(db, id)!;
+    assert.deepEqual([row.end_kind, row.ended_by], ["lost", "daemon"]);
+    assert.match(eventsOf(db, AGENT)[0].content!, /was lost after 0ms: its process went away without reporting\. To run it again: `brane watch resume \d+`/);
+    assert.equal(readToolUse(db, AGENT, watchToolUseKey(id))!.status, "failed");
+    hub.close();
+  });
+
+  it("is kept if it dials again in time, and is never lost because the daemon is leaving", async () => {
+    const { db, hub } = setup({ lostGraceMs: 25 });
+    const { id, secret } = arm(hub);
+    hub.hold(id, secret, () => {})!();
+    const answers: Array<{ status: number }> = [];
+    const withdraw = hub.hold(id, secret, (a) => answers.push(a))!;
+    await settle(60);
+    assert.equal(readWatch(db, id)!.ended_at, null);
+    // Let go, so its process dials the next daemon and this one can exit.
+    hub.close();
+    assert.deepEqual(answers.map((a) => a.status), [503]);
+    withdraw();
+    await settle(60);
+    assert.equal(readWatch(db, id)!.ended_at, null);
+  });
+
+  it("is noticed by the daemon that starts after a reboot", async () => {
+    const { db, hub } = setup();
+    const { id } = arm(hub);
+    hub.close();
+    const next = new WatchHub(db, { pushToolUse: () => {}, announce: () => {}, logDir: "/x", enabled: () => true, maxRunning: () => 8, lostGraceMs: 5, now: () => T0 + 1000 });
+    next.start();
+    await settle();
+    assert.equal(readWatch(db, id)!.end_kind, "lost");
+    next.close();
+  });
+
+  it("only the daemon may say lost", () => {
+    const { hub } = setup();
+    const { id, secret } = arm(hub);
+    assert.equal(hub.report(id, secret, { end: "lost" }).status, 400);
+    hub.close();
+  });
+});
+
+describe("brane watch resume", () => {
+  it("arms the same command again, from the line it last woke on, once", () => {
+    const { db, hub } = setup();
+    const { id, secret } = arm(hub, agent, { ongoing: true, until: "MERGED", cwd: "/work/fold", timeout_ms: 5000 });
+    assert.equal(hub.arm(agent, { resume: id }).status, 409);
+    hub.wake(id, secret, { batch: 1, lines: [{ n: 1, text: "open" }], last: "open" });
+    hub.report(id, secret, { end: "interrupted", signal: "SIGTERM" });
+    assert.deepEqual(resumableWatches(db, AGENT, T0).map((w) => w.id), [id]);
+    assert.equal(hub.arm(other, { resume: id }).status, 403);
+    assert.equal(hub.arm(device, { resume: id }).status, 403);
+    const answer = hub.arm(shell, { resume: id });
+    assert.equal(answer.status, 200);
+    const body = answer.body as Record<string, unknown>;
+    assert.notEqual(body.id, id);
+    assert.deepEqual(
+      [body.command, body.cwd, body.until, body.ongoing, body.last_woke, body.timeout_ms, body.narrative],
+      [["gh", "run", "watch", "1234"], "/work/fold", "MERGED", true, "open", 5000, AGENT],
+    );
+    // Still its agent's, so the agent can stop it.
+    assert.equal(readWatch(db, body.id as number)!.armed_by, AGENT);
+    assert.deepEqual(resumableWatches(db, AGENT, T0), []);
+    assert.match((hub.arm(agent, { resume: id }).body as { error: string }).error, /already resumed, as watch/);
+    assert.equal(hub.arm(agent, { resume: 999 }).status, 404);
+    hub.close();
   });
 });
 
@@ -648,6 +856,12 @@ describe("brane watch log: what it prints", () => {
 
 describe("the event's words", () => {
   const base: WatchRow = {
+    ongoing: 0,
+    cwd: null,
+    wakes: 0,
+    last_woke: null,
+    muted_at: null,
+    resumed_from: null,
     id: 7,
     narrative_id: AGENT,
     armed_by: AGENT,
@@ -792,6 +1006,9 @@ describe("brane watch: parsing", () => {
       timeoutMs: 30 * 60_000,
       command: ["grep", "-h", "--label", "x"],
     });
+    assert.deepEqual(parseWatchArgv(["--ongoing", "--label", "pr", "make"]), { mode: "arm", ongoing: true, label: "pr", command: ["make"] });
+    assert.deepEqual(parseWatchArgv(["resume", "7"]), { mode: "resume", id: 7 });
+    assert.ok("error" in parseWatchArgv(["resume"]));
     assert.deepEqual(parseWatchArgv(["--until", "passed", "--fail=FAIL|✗", "--", "make"]), {
       mode: "arm",
       until: "passed",

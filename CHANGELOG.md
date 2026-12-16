@@ -7,6 +7,55 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.24 - 2026-12-15
+
+Watches that stay armed for the life of a pull request, a `/` in the
+composer that offers protocols as you type, and only a device's token
+speaking as the operator.
+
+- `brane watch --ongoing` wakes the agent on each new line of output
+  and keeps running. A line that repeats the one before it wakes
+  nobody, so a loop that prints a status reports only its changes;
+  lines close together arrive as one event, and more than 20 wakes in
+  an hour mute the watch. It detaches, outlives the agent's pane, and
+  runs for up to a week. Any watch whose process dies without a word
+  now ends as `lost` about a minute later instead of at its timeout,
+  and `brane watch resume <id>` runs an ended watch again. /LIVE_loop
+  asks agents to keep one on every pull request they work on. `brane
+  daemon stop` no longer waits out running watches, and they reconnect
+  across an in-place restart
+  ([#722](https://github.com/benjamn/brane/pull/722)).
+- Typing `/` in the composer opens a row of protocol chips above it,
+  filtered as you type (`/b.s` offers `/brane.scribe` and
+  `/brane.summarize`), and tapping one completes the word; Shift-Tab
+  reaches the chips from the keyboard. A lone `/` shows `/help` first,
+  then what this device sent most recently. `/help` is a new protocol:
+  the agent lists the protocols it can follow, or explains one
+  ([#724](https://github.com/benjamn/brane/pull/724),
+  [#725](https://github.com/benjamn/brane/pull/725)).
+- A protocol's description, in `list_protocols`, `/help` and the chips'
+  tooltips, is its whole first sentence. It used to stop at the end of
+  the file's first line, mid-sentence for most built-ins
+  ([#725](https://github.com/benjamn/brane/pull/725)).
+- A `human_signal` can come only from a device's token. A tokenless
+  request over `daemon.sock`, which any agent running as this account
+  can make, was taken as the operator's (`source: local`) and is now
+  refused. Imported organelle signals are always prefixed `organelle:`
+  ([#719](https://github.com/benjamn/brane/pull/719)).
+- An agent that exits is marked ended, even when its Claude Code
+  session leaves a background process holding a bridge open as the
+  agent; that process's brane tools stop working. A revive closes the
+  bridges of the session it replaces
+  ([#723](https://github.com/benjamn/brane/pull/723)).
+- `brane daemon status` prints the version the running daemon started
+  as and the install it runs from, and says when the version on disk
+  has moved since. `GET /api/status` carries `version`
+  ([#721](https://github.com/benjamn/brane/pull/721)).
+- `brane daemon start --token` is refused, with a pointer to `brane
+  meld`, or to `BRANE_DEVICE_TOKEN_SHA256` to add a device when the
+  socket is out of reach
+  ([#720](https://github.com/benjamn/brane/pull/720)).
+
 ## 0.3.23 - 2026-12-15
 
 A `brane watch` that says why it failed, audio that plays in the chat,
