@@ -4,6 +4,7 @@ import {
   checkMeldHost,
   hostnameOf,
   isFirstMeld,
+  meldMove,
   meldRefusalMessage,
   tailnetOf,
   trustDomainOf,
@@ -117,6 +118,33 @@ describe("meldRefusalMessage", () => {
     const msg = meldRefusalMessage("evil.tail5678.ts.net:443", v);
     assert.match(msg, /^evil\.tail5678\.ts\.net is on tail5678\.ts\.net, but this browser's daemons are on tail1234\.ts\.net\./);
     assert.match(msg, /another browser or profile/);
+  });
+});
+
+describe("meldMove", () => {
+  it("is none for the same address, however it is spelled", () => {
+    assert.equal(meldMove("mac.tail1234.ts.net:47443", "mac.tail1234.ts.net:47443"), "none");
+    assert.equal(meldMove("mac.tail1234.ts.net:47443", " MAC.tail1234.ts.net.:47443"), "none");
+    assert.equal(meldMove("[::1]:58353", "[::1]:58353"), "none");
+  });
+
+  it("is port for another port on the same machine", () => {
+    assert.equal(meldMove("mac.tail1234.ts.net:47443", "mac.tail1234.ts.net:58353"), "port");
+    assert.equal(meldMove("mac.tail1234.ts.net", "mac.tail1234.ts.net:58353"), "port");
+  });
+
+  it("is machine for any other name, one that only looks alike included", () => {
+    const held = "mac.tail1234.ts.net:47443";
+    for (const host of [
+      "mac-1.tail1234.ts.net:47443", "box.tail1234.ts.net:47443", "mac.tail5678.ts.net:47443",
+      "127.0.0.1:47443", "mac.tail1234.ts.net.evil.com:47443", "m\u0430c.tail1234.ts.net:47443",
+    ]) assert.equal(meldMove(held, host), "machine", host);
+  });
+
+  it("is machine when either side doesn't parse, so the doubt is said out loud", () => {
+    assert.equal(meldMove("", "mac.tail1234.ts.net"), "machine");
+    assert.equal(meldMove("mac.tail1234.ts.net", "a/b"), "machine");
+    assert.equal(meldMove("", ""), "machine");
   });
 });
 

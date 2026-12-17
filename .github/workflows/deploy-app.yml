@@ -116,7 +116,7 @@ jobs:
         run: |
           pack="$RUNNER_TEMP/pack"
           mkdir -p "$pack"
-          (cd "$pack" && npm pack "$NAME@$VERSION" --silent)
+          (cd "$pack" && npm pack "$NAME@$VERSION")
           tar xzf "$pack"/*.tgz -C "$pack"
           unpacked=$(node -p 'const p = require(process.argv[1]); p.name + "@" + p.version' "$pack/package/package.json")
           if [ "$unpacked" != "$NAME@$VERSION" ]; then

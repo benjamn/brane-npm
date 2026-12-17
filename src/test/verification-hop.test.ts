@@ -6,7 +6,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { noCredentialCanVerify, proofName, sameTabHopUrl, shouldEndOnHide, verificationRefusal, verifiedPerStatus } from "../shared/verification-hop.js";
+import { ceremonyPageUrl, noCredentialCanVerify, proofName, sameTabHopUrl, shouldEndOnHide, verificationRefusal, verifiedPerStatus } from "../shared/verification-hop.js";
 
 describe("verificationRefusal", () => {
   it("is the gate's 403 and nothing else", () => {
@@ -17,6 +17,23 @@ describe("verificationRefusal", () => {
     assert.equal(verificationRefusal(401, { verification: "required" }), null, "401 is a dead token, never this");
     assert.equal(verificationRefusal(403, null), null);
     assert.equal(verificationRefusal(403, { verification: "later" }), null);
+  });
+});
+
+describe("ceremonyPageUrl", () => {
+  it("passes the daemon's own page through, on any host", () => {
+    for (const url of [
+      "https://mac.tail0000.ts.net:47443/verify#approval=abc&purpose=verify",
+      "http://127.0.0.1:4000/verify#approval=abc",
+    ]) assert.equal(ceremonyPageUrl(url), url);
+  });
+
+  it("refuses anything else a daemon could name, since opening it may run it as the app", () => {
+    for (const raw of [
+      "javascript:alert(1)", "JavaScript:alert(1)//verify", " java\nscript:alert(1)", "javascript://x/verify\nalert(1)",
+      "data:text/html,x", "blob:https://app/verify", "file:///verify", "about:blank", "//host/verify", "/verify", "",
+      "https://mac.tail0000.ts.net/", "https://mac.tail0000.ts.net/verify/../x", null, undefined, {}, ["https://h/verify"],
+    ]) assert.equal(ceremonyPageUrl(raw), null, String(raw));
   });
 });
 

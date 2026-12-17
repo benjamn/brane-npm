@@ -1,6 +1,6 @@
 {
   "name": "brane",
-  "version": "0.3.24",
+  "version": "0.3.25",
   "description": "Userspace daemon and CLI for narrative agent sessions",
   "keywords": [
     "agents",
@@ -76,7 +76,7 @@
     "shiki": "^4.0.2",
     "sqlite-vec": "^0.1.9",
     "stream-json": "^3.7.0",
-    "ws": "^8.19.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
@@ -85,7 +85,7 @@
     "@types/ws": "^8.18.1",
     "micromark-util-types": "^2.0.3",
     "typescript": "^5.7.0",
-    "wrangler": "^4.70.0"
+    "wrangler": "^4.172.1"
   },
   "engines": {
     "node": ">=20"

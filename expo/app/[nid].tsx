@@ -10,6 +10,7 @@ import {
   StyleSheet,
   KeyboardAvoidingView,
   Platform,
+  useWindowDimensions,
   type ViewStyle,
 } from "react-native";
 import { useLocalSearchParams, useRouter, Stack } from "expo-router";
@@ -859,9 +860,22 @@ const InputBar = memo(function InputBar({
               if (!stripRef.current?.contains(e.relatedTarget as Node | null)) setSlash(null);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape" && slash && suggestions.length > 0) {
+              if (!slash || suggestions.length === 0) return;
+              if (e.key === "Escape") {
                 e.preventDefault();
                 setDismissedAt(slash.start);
+                return;
+              }
+              // Tab takes the first chip, as tapping it would. Completing
+              // closes the strip and leaves `/name ` before the caret, so the
+              // next Tab moves on to 🦋 as usual: Tab-Enter still sends.
+              // Shift-Tab still steps back into the chips.
+              if (
+                e.key === "Tab" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey
+                && !e.nativeEvent.isComposing
+              ) {
+                e.preventDefault();
+                pickProtocol(suggestions[0].command);
               }
             }}
             placeholder="Compose message..."
@@ -1480,6 +1494,13 @@ export default function ChatView() {
     setNarrativeCost(costFromMeta(cached));
   }, [nid]);
   const [showSwitcher, setShowSwitcher] = useState(false);
+  // The switcher's cap: 400, or a third of a wide window, whichever is more.
+  // A phone is narrower than 400 anyway, so there it still fills the width
+  // the overlay's padding leaves; only past 1200 does the third take over.
+  // There the centred card spans exactly the middle tab (the tabs are thirds
+  // of the width), so its edges line up with the Terminal tab's: keep the ÷ 3.
+  const { width: windowWidth } = useWindowDimensions();
+  const switcherMaxWidth = Math.max(400, Math.round(windowWidth / 3));
   const [switcherNarratives, setSwitcherNarratives] = useState<NarrativeInfo[]>([]);
   const [switcherLoading, setSwitcherLoading] = useState(false);
   // The sweep below is the heaviest request this screen makes and the first to
@@ -2659,7 +2680,7 @@ export default function ChatView() {
           onPress={() => setShowSwitcher(false)}
           tabIndex={-1}
         >
-          <View style={[styles.switcherContent, FINE_POINTER && styles.switcherContentTall]}>
+          <View style={[styles.switcherContent, { maxWidth: switcherMaxWidth }, FINE_POINTER && styles.switcherContentTall]}>
             <View style={styles.switcherTitleRow}>
               <Text style={styles.switcherTitle}>Switch narrative</Text>
               {/* The one in-app route to the list, needed when a narrative
@@ -3242,8 +3263,8 @@ const styles = StyleSheet.create({
     paddingTop: CARD_TITLE_GAP,
     paddingHorizontal: CARD_SIDE_PAD,
     paddingBottom: CARD_SIDE_PAD - 8,
+    // maxWidth is set inline: 400, or a third of a wide window.
     width: "100%",
-    maxWidth: 400,
     // A cap, not a size: a short list still gets a short card. On a touch
     // screen it leaves backdrop above and below, the easy way to close.
     maxHeight: "80%",

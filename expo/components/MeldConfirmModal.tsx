@@ -1,12 +1,15 @@
 import { Modal, Pressable, Text, View, StyleSheet } from "react-native";
 import type { DaemonStatus } from "@/lib/api";
-import { LOOPBACK } from "@shared/tailnet";
+import { LOOPBACK, meldMove } from "@shared/tailnet";
 
 export interface MeldConfirmInfo {
   status: DaemonStatus;
   host: string;
-  // Whether this brane_id was already in the registry (token rotation case).
-  isUpdate: boolean;
+  /** The address this browser holds for the same brane_id, when it holds one:
+   *  confirming replaces that entry. Usually a fresh token for the same
+   *  address; another address gets said out loud, since the brane_id is only
+   *  what the daemon at the link claims (`meldMove`). */
+  heldHost?: string;
   /** This browser holds no daemon at all yet, or this meld picks the one
    *  tailnet it will accept from then on (src/shared/tailnet.ts). That is the
    *  one meld the rule can't screen, so it gets a warning: a stranger's link
@@ -32,6 +35,9 @@ export default function MeldConfirmModal({
   if (pending?.firstMeld) {
     return <FirstMeld pending={pending} id={id} onConfirm={onConfirm} onCancel={onCancel} />;
   }
+  const held = pending?.heldHost;
+  const move = pending && held !== undefined ? meldMove(held, pending.host) : "none";
+  const isUpdate = held !== undefined;
   return (
     <Modal
       visible={visible}
@@ -42,12 +48,21 @@ export default function MeldConfirmModal({
       <Pressable style={styles.backdrop} onPress={onCancel} tabIndex={-1}>
         <Pressable style={styles.card} onPress={(e) => e.stopPropagation()} tabIndex={-1}>
           <Text style={styles.title}>
-            {pending?.isUpdate ? "Update credentials?" : "Meld this device?"}
+            {move === "machine" ? "Replace this daemon?" : isUpdate ? "Update credentials?" : "Meld this device?"}
           </Text>
-          {pending?.isUpdate ? (
+          {move === "machine" ? (
+            <View style={styles.warning}>
+              <Text style={styles.warningText}>
+                This link says it's a brane you already use, but at a different address. Only
+                continue if you moved or renamed that machine, or used to reach it another way.
+                If someone sent you this link, cancel: another daemon could be posing as yours.
+              </Text>
+            </View>
+          ) : isUpdate ? (
             <Text style={styles.body}>
               You're already paired with this brane. The meld URL has a new
-              token — replace the stored one?
+              token{move === "port" ? " and a new port on the same machine" : ""} — replace the
+              stored one?
             </Text>
           ) : (
             <Text style={styles.body}>
@@ -56,7 +71,7 @@ export default function MeldConfirmModal({
           )}
           <View style={styles.detailsBlock}>
             <DetailRow label="Daemon" value={id} />
-            <DetailRow label="Address" value={pending?.host ?? ""} />
+            <AddressRows held={move === "none" ? undefined : held} host={pending?.host ?? ""} />
             <DetailRow label="Brane" value={pending?.status.brane_id ?? ""} mono />
           </View>
           <View style={styles.buttonRow}>
@@ -68,12 +83,12 @@ export default function MeldConfirmModal({
               <Text style={styles.cancelText}>Cancel</Text>
             </Pressable>
             <Pressable
-              style={[styles.button, styles.confirmButton]}
+              style={[styles.button, move === "machine" ? styles.cautionButton : styles.confirmButton]}
               role="button"
               onPress={onConfirm}
             >
               <Text style={styles.confirmText}>
-                {pending?.isUpdate ? "Update" : "Meld"}
+                {move === "machine" ? "Replace" : isUpdate ? "Update" : "Meld"}
               </Text>
             </Pressable>
           </View>
@@ -118,14 +133,17 @@ function FirstMeld({
               another browser, or removing this one's daemons first.
             </Text>
           )}
-          {pending.isUpdate && (
+          {pending.heldHost !== undefined && (
             <Text style={styles.body}>
               It replaces the daemon this browser already holds for the same brane.
             </Text>
           )}
           <View style={styles.detailsBlock}>
             <DetailRow label="Daemon" value={id} />
-            <DetailRow label="Address" value={pending.host} />
+            <AddressRows
+              held={pending.heldHost !== undefined && meldMove(pending.heldHost, pending.host) !== "none" ? pending.heldHost : undefined}
+              host={pending.host}
+            />
             <DetailRow label="Brane" value={pending.status.brane_id} mono />
           </View>
           <View style={styles.buttonRow}>
@@ -178,11 +196,24 @@ export function MeldRefusedModal({
   );
 }
 
-function DetailRow({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+/** The link's address, under the one it would replace when they differ. */
+function AddressRows({ held, host }: { held?: string; host: string }) {
+  if (held === undefined) return <DetailRow label="Address" value={host} wrap />;
+  return (
+    <>
+      <DetailRow label="Saved" value={held} wrap />
+      <DetailRow label="This link" value={host} wrap />
+    </>
+  );
+}
+
+/** `wrap` for a value that must be read whole: a long machine name would
+ *  otherwise push the part that gives it away off the end of the line. */
+function DetailRow({ label, value, mono, wrap }: { label: string; value: string; mono?: boolean; wrap?: boolean }) {
   return (
     <View style={styles.detailRow}>
       <Text style={styles.detailLabel}>{label}</Text>
-      <Text style={[styles.detailValue, mono && styles.detailValueMono]} numberOfLines={1} selectable>
+      <Text style={[styles.detailValue, mono && styles.detailValueMono]} numberOfLines={wrap ? undefined : 1} selectable>
         {value}
       </Text>
     </View>

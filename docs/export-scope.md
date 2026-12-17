@@ -60,6 +60,18 @@ doesn't say which side of the line was taken. An `except` export drops
 the narrative's summary, which is agent-written over the whole conversation
 and can paraphrase exactly what was left out.
 
+**The app never opens the daemon's document as a page of its own.** A `blob:`
+page has the origin of the page that made it, so a modified daemon's export
+could read every melded daemon's token. `openNarrativeExport` opens a page the
+app writes instead (`exportViewerHtml`, `src/shared/export-page.ts`): the
+document sits in an `<iframe sandbox>` with no scripts and no origin, and the
+💾 beside it is a plain download link to the clean copy, typed
+`application/octet-stream` so that its URL can't be opened as a page either.
+The daemon still sends its own 💾 wrapper, for apps from before this and for a
+browser pointed straight at the route, and `readExport` takes the clean copy
+and its name back out of it, so old and new daemons both work. Printing that
+tab may cut the document off at the frame; print the saved file.
+
 **The complement reads the conversation; the excerpt does not.** `seqs IN
 (…)` is an index lookup per selected message, which is why exporting two
 messages out of ten thousand costs two rows. Excluding two of ten thousand

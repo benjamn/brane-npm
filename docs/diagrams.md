@@ -83,6 +83,16 @@ The fallbacks matter more than the properties: nothing defines the latter, and
 the first draft shipped light-mode values that drew `#33373d` lines on the
 app's `#121214` and the export's `#000`.
 
+**The app checks that promise instead of trusting it.** The daemon answering
+may be a modified one, and its SVG goes into the app's page as markup. So
+`DiagramView` passes it through `safeDiagramSvg` (`src/shared/diagram-svg.ts`),
+which rebuilds it from the elements and attributes `svg.ts` emits. An unknown
+element refuses the drawing, and the fence shows as source; an unknown
+attribute is dropped. **So a change to `svg.ts` that emits a new element or
+attribute must add it there too**, and an app from before the change shows the
+fence as source, or the drawing without the attribute.
+`src/test/diagram-svg.test.ts` fails until the two agree.
+
 **Labels have two grammars, and only one of them is markdown.** In a plain
 label (`A[text]`, `A["text"]`) mermaid honours `<br/>`, `<b>`, `<i>`,
 `<code>`, `<u>`, `<s>` and their kin, and `**x**` is two asterisks, on GitHub

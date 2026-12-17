@@ -7,25 +7,38 @@ import React, { useEffect, useRef, useState } from "react";
 // Why load pdf.js this way? The app is built with web.output:"single", whose
 // metro pipeline won't code-split — a normal `import("pdfjs-dist")` would fold
 // pdf.js (~450KB) into the one main bundle. Instead we ship the standalone ESM
-// build to public/ and import it at *runtime* from a same-origin URL, hidden
-// from metro's static analysis via new Function(). So pdf.js is in no bundle at
-// all — the browser fetches it (and its worker) only when a PDF is opened.
+// build to public/ and add a <script type="module"> for it the first time a
+// PDF is opened, taking the API from the `pdfjsLib` global it sets. So pdf.js
+// is in no bundle at all, and metro never sees an import to follow. Not an
+// eval-style import: the page's Content-Security-Policy refuses those.
 // Those two files are pdf.js's *legacy* build, vendored by `npm run sync:pdfjs`;
 // the modern build calls newer builtins than browsers ship, and renders blank.
-// (There is no CSP on the daemon, so the eval-style import is unblocked.)
-
-const importExternal: (url: string) => Promise<any> =
-  // eslint-disable-next-line no-new-func
-  new Function("u", "return import(u)") as any;
 
 let pdfjsPromise: Promise<any> | null = null;
+// Chromium remembers a module that failed to load and fails it again at once,
+// without asking the network, so each retry needs an address of its own.
+let failedLoads = 0;
 function loadPdfjs(): Promise<any> {
-  if (!pdfjsPromise) {
-    pdfjsPromise = importExternal("/pdf.min.mjs").then((pdfjs) => {
+  pdfjsPromise ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.type = "module";
+    script.src = failedLoads ? `/pdf.min.mjs?retry=${failedLoads}` : "/pdf.min.mjs";
+    // Forget a load that failed (offline, say), so the next PDF tries again.
+    const fail = () => {
+      script.remove();
+      failedLoads++;
+      pdfjsPromise = null;
+      reject(new Error("The PDF viewer could not be loaded"));
+    };
+    script.onerror = fail;
+    script.onload = () => {
+      const pdfjs = (globalThis as any).pdfjsLib;
+      if (!pdfjs) return fail();
       pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-      return pdfjs;
-    });
-  }
+      resolve(pdfjs);
+    };
+    document.head.appendChild(script);
+  });
   return pdfjsPromise;
 }
 

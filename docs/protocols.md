@@ -252,7 +252,11 @@ and each keystroke filters it in memory, in `src/shared/protocol-suggest.ts`:
   counts as `review`. Shared, cross-device recency would be a daemon table
   fed from `announceEvent`; not built.
 - `prelude` is never offered. Escape closes the row for the word being
-  typed. Tab is not taken: it still moves to 🦋, for Tab-Enter sending.
+  typed. Tab takes the first chip, as tapping it would: the word becomes
+  `/name ` and the row closes, so the next Tab moves to 🦋 as it always
+  does and Tab-Enter still sends, with one Tab more when a `/command` is
+  the last word. Shift-Tab steps back into the chips, and a row closed
+  with Escape leaves Tab alone.
 - A chip's tooltip is its protocol's description, with code-span and bold
   marks dropped.
 - Scrolling the row sideways never swipes the pane to the terminal: the

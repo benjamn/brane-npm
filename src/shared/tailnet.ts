@@ -125,6 +125,24 @@ export function isFirstMeld(
   return existingHosts.length === 0 || verdict.setsHome;
 }
 
+/** How far a link's address is from the one this browser holds for the same
+ *  brane. A daemon reports its own `brane_id`, so a link that claims a known
+ *  one is not evidence that it is that daemon: the address is all the browser
+ *  knows for itself, and what differs about it is what the card must say.
+ *  `port` is the same machine, where a daemon may have moved or another
+ *  account may run its own. `machine` is another hostname, an address that
+ *  doesn't parse included. Two names of one machine (`127.0.0.1` and its
+ *  tailnet name) read as `machine`: nothing here can tell them apart. */
+export type MeldMove = "none" | "port" | "machine";
+
+export function meldMove(held: string, candidate: string): MeldMove {
+  const a = hostnameOf(held);
+  const b = hostnameOf(candidate);
+  if (a === null || b === null || a !== b) return "machine";
+  const port = (h: string) => new URL(`http://${h.trim()}`).port;
+  return port(held) === port(candidate) ? "none" : "port";
+}
+
 /** The refusal in words, for the meld card and the add-daemon form. */
 export function meldRefusalMessage(candidate: string, verdict: Extract<MeldHostVerdict, { ok: false }>): string {
   if (verdict.domain === null) return `"${candidate}" is not a daemon address.`;

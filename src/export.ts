@@ -9,6 +9,7 @@ import { math } from "./math-syntax.js";
 import { NID_PATTERN, NID_REF_PATTERN } from "./shared/markdown-nids.js";
 import { isInlinePayload, INLINE_PAYLOAD_MIME } from "./shared/payload-inline.js";
 import { readEvents, readEventsBySeqs } from "./db/events.js";
+import { withSaveButton } from "./shared/export-page.js";
 import { exportFileName, type SeqSelectionMode } from "./shared/export-selection.js";
 import { getPayloadsDir } from "./db/schema.js";
 import { highlightHtml } from "./highlight.js";
@@ -710,25 +711,9 @@ ${messagesHtml}
   // Interactive wrapper: add a 💾 button that downloads the clean HTML.
   // The clean version is embedded as base64 so the button is self-contained.
   const cleanBase64 = Buffer.from(cleanHtml, "utf-8").toString("base64");
-  return cleanHtml.replace(
-    "</header>",
-    `<button id="save-btn" onclick="saveHtml()">💾</button>
-</header>
-<script>
-function saveHtml() {
-  var raw = atob("${cleanBase64}");
-  var bytes = new Uint8Array(raw.length);
-  for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  var blob = new Blob([new TextDecoder().decode(bytes)], { type: 'text/html' });
-  var url = URL.createObjectURL(blob);
-  var a = document.createElement('a');
-  a.href = url;
-  a.download = ${JSON.stringify(exportFileName(nid, selectedSeqs ? { seqs: exportedMessageSeqs, total: totalMessages } : null))};
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-` + `<` + `/script>`,
+  return withSaveButton(
+    cleanHtml,
+    cleanBase64,
+    exportFileName(nid, selectedSeqs ? { seqs: exportedMessageSeqs, total: totalMessages } : null),
   );
 }

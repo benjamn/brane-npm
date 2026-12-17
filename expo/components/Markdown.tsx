@@ -16,6 +16,7 @@ import { NID_REF_PATTERN, narrativeIdLinks } from "@shared/markdown-nids";
 import { mentionLinks } from "@shared/markdown-mentions";
 import { listIsLoose, listItemRowMarginTop, listParagraphOverride } from "@shared/markdown-lists";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { isPageScheme } from "@shared/link-scheme";
 import { linkedProtocols, protocolLinks } from "@shared/markdown-protocols";
 import { MATH_BLOCK_CSS, prepareMathMarkdown, renderMathHtml } from "@shared/markdown-math";
 import { inAppLinkProps, narrativeHref } from "@/lib/routes";
@@ -469,10 +470,11 @@ export const MarkdownContent = memo(function MarkdownContent({
           </Text>
         );
       }
-      // Any URL scheme (http, https, mailto, brane://, javascript, etc.)
+      // Any URL scheme (http, https, mailto, brane://, etc.)
       if (SCHEME_RE.test(url)) {
-        if (url.startsWith("brane://")) {
-          // Unrecognized brane:// URL — render plain (no handler to match)
+        if (url.startsWith("brane://") || isPageScheme(url)) {
+          // Unrecognized brane:// URL (no handler to match), or one that would
+          // run as this page (javascript:, data:) — render plain
           return <Text key={node.key} style={styles.link}>{children}</Text>;
         }
         return (

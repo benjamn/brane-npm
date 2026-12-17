@@ -21,7 +21,7 @@ import type { ProtocolNamespace } from "@shared/protocol-names";
 import type { AgentHistoryEntry } from "@shared/agent-recency";
 export type { AgentHistoryEntry } from "@shared/agent-recency";
 import { formatSeqModeParam, formatSeqParam, type SeqSelectionMode } from "@shared/export-selection";
-import { verificationRefusal, type StatusVerification, type VerificationKind } from "@shared/verification-hop";
+import { ceremonyPageUrl, verificationRefusal, type StatusVerification, type VerificationKind } from "@shared/verification-hop";
 import {
   SWITCHER_PROBE_ATTEMPTS,
   SWITCHER_PROBE_TIMEOUT_MS,
@@ -1484,7 +1484,9 @@ export async function beginCeremony(
   const res = await fetchWithTimeout(apiUrl(conn, path), { method: "POST", headers: NO_HEADERS });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `Verification ${res.status}`);
-  return data;
+  const url = ceremonyPageUrl(data.url);
+  if (!url) throw new Error("This daemon gave an address for its verification page that isn't one");
+  return { ...data, url };
 }
 
 /** The app went to the background: this device's window ends now.

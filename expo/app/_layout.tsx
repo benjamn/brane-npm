@@ -36,7 +36,7 @@ import MeldConfirmModal, {
   type MeldConfirmInfo,
   type MeldRefusal,
 } from "@/components/MeldConfirmModal";
-import { checkMeldHost, isFirstMeld, meldRefusalMessage } from "@shared/tailnet";
+import { checkMeldHost, isFirstMeld, meldMove, meldRefusalMessage } from "@shared/tailnet";
 import { installNoPan } from "@/lib/noPan";
 import { installVerification, noteVerified, refreshStatus, requireVerification } from "@/lib/verification";
 import LockSheet from "@/components/LockSheet";
@@ -58,7 +58,9 @@ interface BraneContextValue {
   activeBraneId: string | null;
   switchDaemon: (id: string) => void;
   switchBrane: (braneId: string | null) => void;
-  addDaemon: (host: string, token: string) => Promise<DaemonEntry>;
+  /** Null when the daemon claims a brane this browser holds at another
+   *  machine: nothing is saved until the meld card is answered. */
+  addDaemon: (host: string, token: string) => Promise<DaemonEntry | null>;
   removeDaemon: (id: string) => void;
   /** Put a daemon away (or bring it back): it keeps its token, but this
    *  browser stops connecting to it. Archiving the active one switches to
@@ -419,7 +421,7 @@ export default function RootLayout() {
           setPendingMeld({
             status,
             host: urlParams.host,
-            isUpdate: existing !== undefined,
+            heldHost: existing?.host,
             // The one meld the tailnet rule can't screen: nothing melded here
             // yet (archived included), or this link picks the tailnet.
             firstMeld: isFirstMeld(
@@ -504,10 +506,18 @@ export default function RootLayout() {
   );
 
   const handleAddDaemon = useCallback(
-    async (host: string, token: string): Promise<DaemonEntry> => {
+    async (host: string, token: string): Promise<DaemonEntry | null> => {
       const verdict = checkMeldHost(host, loadDaemons().map((d) => d.host));
       if (!verdict.ok) throw new Error(meldRefusalMessage(host, verdict));
       const status = await probeDaemon(host, token);
+      // Typing an address is asking for it, so a new daemon or a fresh token
+      // needs no card. Replacing a daemon with one on another machine does.
+      const held = loadDaemons().find((d) => d.brane_id === status.brane_id);
+      if (held && meldMove(held.host, host) === "machine") {
+        pendingTokenRef.current = { host, token };
+        setPendingMeld({ status, host, heldHost: held.host });
+        return null;
+      }
       const entry: DaemonEntry = {
         id: `${status.username}@${status.hostname}`,
         host,

@@ -7,6 +7,43 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.25 - 2026-12-17
+
+A security release: a modified daemon can no longer run script in the
+app and take the tokens of your other daemons. Update if you meld more
+than one daemon, or open meld links from other people.
+
+- The app never runs what a daemon sends. In 0.3.24 and earlier, a
+  modified daemon could put script in a diagram, an exported narrative
+  or the address of the verification page, and read the token of every
+  daemon melded in that browser. Diagrams are now rebuilt from known
+  shapes, exports open in a frame that runs no scripts, and the app
+  opens only a real verification page. A `javascript:` or `data:` link
+  in a message shows as plain text
+  ([#731](https://github.com/benjamn/brane/pull/731)).
+- As a second layer, the app's page carries a Content-Security-Policy
+  that lets only the app's own scripts run
+  ([#732](https://github.com/benjamn/brane/pull/732)).
+- Melding warns before it replaces a daemon you already have with one
+  on another machine, and shows both addresses. **+ Add Daemon**, which
+  used to replace it without asking, now stops for the same warning.
+  You will also see it after renaming or moving a machine yourself
+  ([#733](https://github.com/benjamn/brane/pull/733)).
+- PDFs open again after the viewer fails to load once, on a dropped
+  connection for example. It used to stay broken until you reloaded the
+  page ([#732](https://github.com/benjamn/brane/pull/732),
+  [#735](https://github.com/benjamn/brane/pull/735)).
+- Tab in the composer completes a `/` command with the first chip, as
+  tapping the chip does
+  ([#729](https://github.com/benjamn/brane/pull/729)).
+- The narrative switcher grows to a third of a wide window, so long
+  titles have more room
+  ([#730](https://github.com/benjamn/brane/pull/730)).
+- Updated dependencies fix two ways to hang or exhaust brane: a crafted
+  link could freeze the app's tab, and a client holding a token could
+  grow the daemon's memory without limit
+  ([#728](https://github.com/benjamn/brane/pull/728)).
+
 ## 0.3.24 - 2026-12-15
 
 Watches that stay armed for the life of a pull request, a `/` in the

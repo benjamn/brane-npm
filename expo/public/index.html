@@ -4,6 +4,22 @@
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
     <!--
+      No script runs here but this origin's own files and the one inline script
+      below, named by its hash. A daemon's answers are data (SECURITY.md, "What
+      a daemon sends is never run"); this is what holds if a renderer gets that
+      wrong. First in the head, since a policy covers only what follows it, and
+      a <meta> so that the shared app, a daemon's copy and the service worker's
+      cached page all carry it. Not a response header: on the pdf.js worker's
+      own file that would reach inside the worker, which compiles functions.
+      It limits scripts only. The app connects to whatever daemon was melded
+      and shows images from anywhere, so it cannot stop data from leaving.
+      Under `expo start` it also refuses live reload, which evals: reload the
+      page by hand.
+      Editing the script changes its hash: src/test/app-csp.test.ts fails and
+      prints the new one.
+    -->
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'sha256-7392LPVYBO6KEA5pXWRrYcXJYOfplOTsxve2dt95Qjg='; object-src 'none'; base-uri 'none'" />
+    <!--
       The viewport, and the html/body/#root rules at the end of the reset below,
       have to be here and not only in the runtime `<Head>` in app/_layout.tsx:
       with `output: "single"` that one lands once the ~2 MB bundle has executed,

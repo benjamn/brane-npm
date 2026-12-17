@@ -19,6 +19,24 @@ export function verificationRefusal(status: number, body: unknown): Verification
   return v === "required" || v === "fresh" ? v : null;
 }
 
+/** The ceremony page's address as the daemon gave it, or null when it isn't
+ *  one. The app opens this, and a window or tab sent to a `javascript:`
+ *  address runs it as the page that sent it, so a modified daemon could name
+ *  one and read every token the app holds. The host is not checked: from a
+ *  loopback or LAN address the page is rightly on another, the daemon's
+ *  tailnet name. The answer is the parsed form, so what was checked is what
+ *  is opened. */
+export function ceremonyPageUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return url.pathname === "/verify" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The ceremony page's URL for a hop in this same tab, when no window could
  *  be opened: the page offers the way back as a link. Only an http(s) page
  *  is a way back. The return rides in the fragment beside the approval, so
