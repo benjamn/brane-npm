@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { isCurrent, placeRegion, regionDensity, sharpRegion, visibleRegion, type Rect } from "@shared/pdf-region";
 
 // Why not just <iframe src=pdf>? On iOS Safari the browser's built-in PDF
 // viewer renders page one only, with no scroll or zoom. Painting each page to
@@ -52,8 +53,9 @@ const viewState = new Map<string, { zoom: number; left: number; top: number }>()
 // Re-rendering 34 pages at a higher zoom spikes memory, and iOS WebKit reloads
 // the tab under memory pressure. Each canvas is rasterized once at fit-width ×
 // device-pixel-ratio (constant memory); zoom just scales its CSS box, so the
-// browser upscales the existing bitmap (crisp within the pixel-ratio headroom)
-// and native scroll keeps panning.
+// browser upscales the existing bitmap and native scroll keeps panning. What
+// that leaves soft is redrawn sharply over it, for the part on screen only
+// (the sharp layer, below).
 function applyZoom(stage: HTMLDivElement, zoom: number) {
   for (const el of Array.from(stage.children)) {
     const c = el as HTMLElement;
@@ -66,6 +68,19 @@ function applyZoom(stage: HTMLDivElement, zoom: number) {
   }
 }
 
+/** A sharp drawing of part of one page, laid over it. `region` is in the
+ *  page's CSS pixels at the page width `pageW` it was drawn for. */
+interface Sharp {
+  canvas: HTMLCanvasElement;
+  pageW: number;
+  region: Rect;
+}
+
+/** How long the view must hold still before it is redrawn. */
+const SHARPEN_AFTER_MS = 120;
+
+const boxOf = (el: HTMLElement): Rect => ({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
+
 type Status = "loading" | "ready" | "error";
 
 const MIN_Z = 1; // fit-to-width
@@ -76,6 +91,11 @@ export function PdfView({ url }: { url: string }) {
   const stageRef = useRef<HTMLDivElement | null>(null); // holds the page canvases
   const docRef = useRef<any>(null);
   const renderIdRef = useRef(0);
+  // The pages and their canvases, in order, for the sharp layer to draw from.
+  const pagesRef = useRef<{ page: any; canvas: HTMLCanvasElement }[]>([]);
+  // Set by the sharp layer's effect: redraw soon, and put what is drawn back
+  // over its page after a zoom has resized it.
+  const sharpRef = useRef<{ schedule: () => void; place: () => void } | null>(null);
   const [zoom, setZoom] = useState(() => viewState.get(url)?.zoom ?? 1);
   const zoomRef = useRef(zoom); // committed zoom, mirrored for touch handlers
   const [status, setStatus] = useState<Status>("loading");
@@ -169,6 +189,7 @@ export function PdfView({ url }: { url: string }) {
         jobs.push({ page, canvas, viewport });
       }
       applyZoom(stage, zoomRef.current);
+      pagesRef.current = jobs;
 
       // Restore the persisted scroll offset for this url (hold position across
       // re-renders / remounts).
@@ -177,6 +198,7 @@ export function PdfView({ url }: { url: string }) {
         scroll.scrollLeft = saved.left;
         scroll.scrollTop = saved.top;
       }
+      sharpRef.current?.schedule();
 
       // Pass 2 — paint (viewport already carries the dpr scale).
       for (const { page, canvas, viewport } of jobs) {
@@ -193,7 +215,119 @@ export function PdfView({ url }: { url: string }) {
       }
     })();
     return () => {
+      // Never let the sharp layer draw from a document that is gone, nor a
+      // render still fetching that document's pages put them back.
+      renderIdRef.current++;
+      pagesRef.current = [];
       for (const t of tasks) t.cancel?.();
+    };
+  }, [status, url]);
+
+  // The sharp layer. Once a zoomed view holds still, the part of each page on
+  // screen is drawn again at the size it is shown, over the stretched one. A
+  // drawing replaces the last only when it is finished, so nothing blinks,
+  // and there is never more of it than a screen and its margin.
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    const stage = stageRef.current;
+    if (!scroll || !stage || status !== "ready") return;
+    const drawn = new Map<number, Sharp>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let run = 0;
+    let task: any = null;
+
+    const drop = (i: number) => {
+      const s = drawn.get(i);
+      if (!s) return;
+      s.canvas.remove();
+      // Give the memory back now; iOS is slow to collect a canvas.
+      s.canvas.width = s.canvas.height = 0;
+      drawn.delete(i);
+    };
+    const placeOne = (i: number) => {
+      const s = drawn.get(i);
+      const under = pagesRef.current[i]?.canvas;
+      if (!s || !under) return;
+      const at = placeRegion(s.pageW, s.region, boxOf(under));
+      s.canvas.style.left = `${at.left}px`;
+      s.canvas.style.top = `${at.top}px`;
+      s.canvas.style.width = `${at.width}px`;
+      s.canvas.style.height = `${at.height}px`;
+    };
+
+    const sharpen = async () => {
+      const mine = ++run;
+      task?.cancel?.();
+      if (zoomRef.current <= 1.001) {
+        for (const i of [...drawn.keys()]) drop(i);
+        return;
+      }
+      const view = { left: scroll.scrollLeft, top: scroll.scrollTop, width: scroll.clientWidth, height: scroll.clientHeight };
+      for (let i = 0; i < pagesRef.current.length; i++) {
+        const { page, canvas: under } = pagesRef.current[i];
+        const box = boxOf(under);
+        const needed = visibleRegion(box, view);
+        const region = sharpRegion(box, view);
+        if (!needed || !region) {
+          drop(i);
+          continue;
+        }
+        const have = drawn.get(i);
+        if (have && isCurrent(have.pageW, have.region, box, needed)) continue;
+
+        const density = regionDensity(region, window.devicePixelRatio || 1);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.floor(region.width * density);
+        canvas.height = Math.floor(region.height * density);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) continue;
+        const unit = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({
+          scale: (box.width / unit.width) * density,
+          offsetX: -region.left * density,
+          offsetY: -region.top * density,
+        });
+        task = page.render({ canvas, canvasContext: ctx, viewport });
+        try {
+          await task.promise;
+        } catch {
+          // Overtaken by a newer view, or the page can't be drawn: the
+          // stretched one is still there.
+          canvas.width = canvas.height = 0;
+          if (run !== mine) return;
+          continue;
+        }
+        if (run !== mine) {
+          canvas.width = canvas.height = 0;
+          return;
+        }
+        drop(i);
+        canvas.dataset.sharp = "";
+        canvas.style.position = "absolute";
+        canvas.style.pointerEvents = "none";
+        // Its size as drawn: whole canvas pixels can be a hair under `region`.
+        const size = { width: canvas.width / density, height: canvas.height / density };
+        drawn.set(i, { canvas, pageW: box.width, region: { ...region, ...size } });
+        placeOne(i);
+        stage.appendChild(canvas);
+      }
+    };
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(sharpen, SHARPEN_AFTER_MS);
+    };
+    sharpRef.current = { schedule, place: () => { for (const i of drawn.keys()) placeOne(i); } };
+    scroll.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    schedule();
+    return () => {
+      run++;
+      clearTimeout(timer);
+      task?.cancel?.();
+      sharpRef.current = null;
+      scroll.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      for (const i of [...drawn.keys()]) drop(i);
     };
   }, [status, url]);
 
@@ -267,10 +401,16 @@ export function PdfView({ url }: { url: string }) {
       stage.style.transformOrigin = "";
       // CSS-resize (no re-raster), then put the focal point back under the fingers.
       applyZoom(stage, committed);
+      sharpRef.current?.place();
       scroll.scrollLeft = Math.max(0, fx * k - pinch.screenX);
       scroll.scrollTop = Math.max(0, fy * k - pinch.screenY);
       pinch = null;
-      if (Math.abs(committed - zoomRef.current) > 0.001) setZoom(committed);
+      if (Math.abs(committed - zoomRef.current) > 0.001) {
+        // Now, not on the next render: the redraw reads it.
+        zoomRef.current = committed;
+        setZoom(committed);
+      }
+      sharpRef.current?.schedule();
     };
 
     const onScroll = () => {
@@ -309,7 +449,8 @@ const SCROLL: React.CSSProperties = {
   touchAction: "pan-x pan-y",
   WebkitOverflowScrolling: "touch",
 };
-const STAGE: React.CSSProperties = { transformOrigin: "0 0" };
+// Positioned, so a page's offset and a sharp drawing's place are both from it.
+const STAGE: React.CSSProperties = { position: "relative", transformOrigin: "0 0" };
 const ERR: React.CSSProperties = { color: "#f88", padding: 12, fontFamily: "monospace", fontSize: 13 };
 
 export default PdfView;

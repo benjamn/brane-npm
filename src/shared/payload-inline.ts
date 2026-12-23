@@ -105,10 +105,18 @@ export function isAudioPayload(path: string): boolean {
   return payloadExtname(path) in AUDIO_PAYLOAD_MIME;
 }
 
-/** Whether a payload *URL* is a video: by its path, never the `?token=` or
- *  fragment after it, which could hold a dot of their own. */
+/** The path of the file a daemon URL serves: a payload's is the URL's own,
+ *  without the `?token=` or fragment after it, which could hold a dot of
+ *  their own; a fold file's (`/api/files?path=…`) is that one parameter. */
+export function servedPath(url: string): string {
+  const [base, query = ""] = url.split("#")[0].split("?");
+  if (base.endsWith("/api/files")) return new URLSearchParams(query).get("path") ?? "";
+  return base;
+}
+
+/** Whether a payload or fold file's *URL* is a video. */
 export function isVideoPayloadUrl(url: string): boolean {
-  return isVideoPayload(url.split(/[?#]/)[0]);
+  return isVideoPayload(servedPath(url));
 }
 
 /** Whether the daemon may serve this payload without

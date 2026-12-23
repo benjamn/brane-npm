@@ -58,6 +58,9 @@ export default function VideoPlayer({
   onExpand,
   fullscreen,
   startAt,
+  onError,
+  videoRef,
+  bare,
 }: {
   uri: string;
   label: string;
@@ -71,9 +74,23 @@ export default function VideoPlayer({
   fullscreen?: boolean;
   /** Where to pick up, once the video can seek. */
   startAt?: VideoStart | null;
+  /** The browser can't play it: damaged, or a codec it lacks. */
+  onError?: () => void;
+  /** Handed the `<video>`, for the lightbox to zoom. */
+  videoRef?: { current: HTMLImageElement | HTMLVideoElement | null };
+  /** Only the picture: no ▶, ⛶ or scrubber over it, while it is zoomed. A
+   *  tap still plays or pauses. */
+  bare?: boolean;
 }) {
   const ref = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
+  useEffect(() => {
+    if (!videoRef) return;
+    const v = ref.current;
+    videoRef.current = v;
+    // An image that took this video's place has already put itself here.
+    return () => { if (videoRef.current === v) videoRef.current = null; };
+  }, [videoRef]);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isFull, setIsFull] = useState(false);
@@ -191,6 +208,7 @@ export default function VideoPlayer({
             toggle();
           }
         }}
+        onError={onError}
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
         onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
@@ -214,7 +232,7 @@ export default function VideoPlayer({
           ...videoStyle,
         }}
       />
-      {!playing && (
+      {!playing && !bare && (
         <div aria-hidden style={PLAY_BADGE_WRAP}>
           <svg width={44} height={44} viewBox="0 0 44 44">
             <circle cx={22} cy={22} r={22} fill="rgba(0, 0, 0, 0.45)" />
@@ -222,6 +240,8 @@ export default function VideoPlayer({
           </svg>
         </div>
       )}
+      {/* Hidden rather than unmounted: the line is painted through its ref. */}
+      <div style={{ display: "contents", visibility: bare ? "hidden" : undefined }}>
       <div ref={lineRef} aria-hidden style={{ ...SCRUBBER, ...(scrubbing || keyFocus ? SCRUBBER_ACTIVE : null) }}>
         <div style={{ ...LINE, ...(scrubbing || keyFocus ? LINE_ACTIVE : null) }} />
         <div style={{ ...BLOOM, ...(scrubbing || keyFocus ? BLOOM_ACTIVE : null) }} />
@@ -313,6 +333,7 @@ export default function VideoPlayer({
           ⛶
         </button>
       )}
+      </div>
     </div>
   );
 }

@@ -279,6 +279,18 @@ describe("/api/files: plain files", () => {
     assert.ok(f.hex);
   });
 
+  it("never calls an image too large: the browser streams it", async () => {
+    const bytes = Buffer.alloc(3 * 1024 * 1024, 1);
+    const source = {
+      size: bytes.length,
+      mtimeMs: 0,
+      read: async () => { throw new Error("the JSON for an image reads none of it"); },
+    } as unknown as Parameters<typeof respondWithSource>[0];
+    const f = asFile(await respondWithSource(source, "big.png", "big.png", { mimeTypes: MIME }));
+    assert.equal(f.binary, true);
+    assert.ok(!f.truncated);
+  });
+
   it("streams any file raw, text included, so Download works on large text", async () => {
     const bytes = await rawBytes(await browse("dir/hello.ts", { raw: true }));
     assert.equal(bytes.toString(), "export const x = 1;\n");

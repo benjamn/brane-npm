@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { isAudioPayload, isInlinePayload, isVideoPayload, isVideoPayloadUrl, servesPayloadInline, attachmentDisposition } from "../shared/payload-inline.js";
+import { isAudioPayload, isInlinePayload, isVideoPayload, isVideoPayloadUrl, servedPath, servesPayloadInline, attachmentDisposition } from "../shared/payload-inline.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -57,6 +57,10 @@ describe("isVideoPayload", () => {
     assert.equal(isVideoPayloadUrl("https://h:1/api/payloads/n/1_0.mp4?token=a.b.png"), true);
     assert.equal(isVideoPayloadUrl("https://h:1/api/payloads/n/1_0.png?token=a.mp4"), false);
     assert.equal(isVideoPayloadUrl("https://h:1/api/payloads/n/1_0.webm#t=0.001"), true);
+    // A fold file's path is a parameter, and only that parameter counts.
+    assert.equal(isVideoPayloadUrl("https://h:1/api/files?nid=n&path=a+b%2Fclip.MP4&raw=1&token=t"), true);
+    assert.equal(isVideoPayloadUrl("https://h:1/api/files?nid=n&path=a.png&raw=1&token=t.mp4"), false);
+    assert.equal(servedPath("https://h:1/api/files?nid=n&path=a+b%2Fclip.MP4&raw=1&token=t"), "a b/clip.MP4");
   });
 
   test("raw streams and the like are still files", () => {

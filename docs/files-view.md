@@ -26,12 +26,37 @@ it byte by byte (`src/test/files-browse.test.ts`, which needs no `zip` or
 |---|---|---|
 | Source and text | Shiki-highlighted code with line anchors | `CodeView` |
 | Markdown (`.md`, `.mdx`, and `.md.gz`) | Rendered, math and diagrams included | `MarkdownContent` |
-| Images, PDFs | Inline image; pdf.js pages | `<img>`, `PdfView` |
+| Images (`.png` `.jpg` `.gif` `.webp` `.bmp` `.avif` `.svg`), video (`.mp4` `.m4v` `.mov` `.webm`) | The lightbox, over the folder's listing (see [Images and videos](#images-and-videos-open-in-the-lightbox)) | `Lightbox` |
+| PDFs | pdf.js pages | `PdfView` |
 | Audio (`.mp3` `.m4a` `.aac` `.flac` `.ogg` `.opus` `.wav` `.aiff`) | A player, in place, that keeps playing while the tab is hidden or another narrative is on top (see [Audio keeps playing](#audio-keeps-playing)) | `AudioView` |
 | **Anything else** | Hex, `xxd`-style, 16 KB a page, 16 bytes a row (8 on a phone), searchable to the last byte | `HexView` |
 | `.zip` and its kin (`.jar` `.war` `.aar` `.apk` `.ipa` `.whl` `.epub` `.docx` `.xlsx` `.pptx` `.odt` `.nupkg` `.vsix` `.xpi` …) | A folder | `src/files/zip.ts` |
 | `.tar`, `.tar.gz`/`.tgz`, `.tar.br`, `.tar.zst` (Node ≥ 22.15) | A folder | `src/files/tar.ts` |
 | `.gz`, `.br`, `.zst` | What they compress, named by what's inside | `archiveFormatFor` |
+
+### Images and videos open in the lightbox
+
+There is no inline view of an image or a video, so there is one way to look
+at one, the same as in the chat, and no size limit on it: the browser streams
+the raw URL, so the 2 MB limit is for text, which is loaded and highlighted
+whole. `FilesView` derives the lightbox from its path. When the path is an
+image or a video (`isLightboxFile`, `src/shared/lightbox-gallery.ts`), the
+pane shows the *folder* and the lightbox shows the file. A link, a reload and
+Meld all land on it for free; a step sets the path to the neighbor, and
+closing sets it to the folder, whose listing never unmounted and so hasn't
+scrolled. The stops are the folder's images and videos in the listing's own
+order (`folderGallery`), archives included.
+
+Two things can wear an image's name and not be one, and only the listing
+tells: a folder called `shots.png`, and a link inside an archive. Both get
+their ordinary view. A file the browser can't show (damaged, or a codec it
+lacks) says so there and offers **Download**. The lightbox shows only while the Files pane does,
+because the path outlives a switch to another tab. What it costs: with Chat
+and Files pinned side by side, an image covers both.
+
+A horizontal swipe that starts on Files doesn't change tabs, as it does from
+Chat and Terminal: long lines, wide tables and PDFs are swiped for their own
+sake.
 
 **PDFs use pdf.js's legacy build.** `PdfView` imports `public/pdf.min.mjs`
 and its worker at runtime, and both come from `pdfjs-dist/legacy/build/`
@@ -39,6 +64,15 @@ and its worker at runtime, and both come from `pdfjs-dist/legacy/build/`
 calls `Map.prototype.getOrInsertComputed` with no fallback, so on a browser
 without it the first `page.render` throws and every page stays blank. The
 legacy build carries the core-js polyfills, worker included, for about 60 KB.
+
+**A zoomed PDF is sharp where you are looking.** Every page is drawn once, at
+fit-to-width, and a pinch stretches that: redrawing whole pages at 6× runs
+iOS out of memory. Once the view holds still for 120 ms, the part of each page
+on screen, plus a quarter of a screen around it, is drawn again at the size it
+is shown and laid over the stretched one. That drawing's size depends on the
+screen, never on the zoom or the number of pages, and it replaces the last one
+only when finished, so a fast scroll shows soft text for a moment and never a
+blank (`src/shared/pdf-region.ts`, pinned by `src/test/pdf-region.test.ts`).
 
 **Hex is the floor.** A file is binary when a NUL appears in its first 8000
 bytes, git's rule, and it pages rather than truncating, so a 50 MB `.so` is
@@ -160,7 +194,7 @@ what types a payload; `isAudioPayload` picks the card in the Files view; and
 the same predicate picks it in the chat. (It used to live twice, kept in step
 by hand.) The audio check sits before the "too
 large" check in `FileView`: a song is past the inline limit by nature, and it
-streams rather than loads. 🔎 is not offered on audio, as it isn't on images.
+streams rather than loads. 🔎 is not offered on audio.
 Media Session metadata (`title` from the file name, `artist` from its folder)
 names the track that started last where the OS shows what's playing, and
 wires play, pause and seek on earbuds and the lock screen; where the API is

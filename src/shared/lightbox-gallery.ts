@@ -14,11 +14,31 @@
  * arrived in the chat since that list was read. The lightbox needs a
  * payload's URL, never its message, so nothing is paged into the chat.
  *
+ * The Files view has a gallery too: the images and videos of the folder it
+ * is showing (`folderGallery`).
+ *
  * Pure, so the stepping rules are pinned by `src/test/lightbox-gallery.test.ts`
  * rather than by a browser.
  */
 
 import { isInlinePayload, isVideoPayload } from "./payload-inline.js";
+
+/** Whether the lightbox is what shows this file: an image or a video. The
+ *  Files view has no other view for either. */
+export function isLightboxFile(path: string): boolean {
+  return isInlinePayload(path) || isVideoPayload(path);
+}
+
+/** The names in a folder's listing the lightbox steps through, in the order
+ *  the listing shows them. A folder named like an image is a folder, and a
+ *  link inside an archive is never followed, so neither is a stop. */
+export function folderGallery(
+  entries: readonly { name: string; is_dir: boolean; link?: string }[],
+): string[] {
+  return entries
+    .filter((e) => !e.is_dir && e.link === undefined && isLightboxFile(e.name))
+    .map((e) => e.name);
+}
 
 /** The slice of an event the gallery reads. */
 export interface GalleryEvent {
@@ -49,8 +69,8 @@ export function mergeGallery(full: readonly string[] | null, loaded: readonly st
 }
 
 /** Where `current` sits in `gallery`, and what lies either side of it.
- *  `index` is -1 when `current` isn't in the gallery at all (an image opened
- *  from the Files view, say), and then there is nowhere to step. No
+ *  `index` is -1 when `current` isn't in the gallery at all (a hidden
+ *  file the folder's listing leaves out, say), and then there is nowhere to step. No
  *  wrap-around: the first image has no `prev` and the last no `next`, so the
  *  ends of the chat read as ends. */
 export function galleryPosition<T>(

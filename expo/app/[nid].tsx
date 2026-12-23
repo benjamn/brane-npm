@@ -59,6 +59,7 @@ import { narrativeHref, fileHref, inAppLinkProps, trackHref } from "@/lib/routes
 import { downloadUrl, downloadNameFor } from "@/lib/download";
 import FilesView, { parseRelLink, type FilesViewHandle } from "@/components/FilesView";
 import SpawnDialog from "@/components/SpawnDialog";
+import { touchPoint } from "@shared/touch-point";
 import Lightbox from "@/components/Lightbox";
 import VideoPlayer, { type VideoStart } from "@/components/VideoPlayer";
 import { galleryPaths, mergeGallery } from "@shared/lightbox-gallery";
@@ -1011,16 +1012,15 @@ const NarrativeHeader = memo(function NarrativeHeader({
   const swipeHandlers = {
     onTouchStart: (e: any) => {
       swipedRef.current = false;
-      const touch = e.nativeEvent;
-      swipeStartRef.current = menuVisible ? null : { x: touch.pageX, y: touch.pageY };
+      swipeStartRef.current = menuVisible ? null : touchPoint(e);
     },
     onTouchEnd: (e: any) => {
       const start = swipeStartRef.current;
       swipeStartRef.current = null;
       if (!start) return;
-      const touch = e.nativeEvent;
-      const dx = touch.pageX - start.x;
-      const dy = touch.pageY - start.y;
+      const end = touchPoint(e);
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
       if (dy > 60 && dy > Math.abs(dx) * 1.5) {
         swipedRef.current = true;
         onDismiss();
@@ -1312,15 +1312,11 @@ export default function ChatView() {
     setFilesPath(parsed.path);
     setFilesLine(parsed.line);
     setFilesLineEnd(parsed.lineEnd);
-    const lineStr = parsed.line
-      ? (parsed.lineEnd && parsed.lineEnd > parsed.line
-          ? `${parsed.line}-${parsed.lineEnd}`
-          : String(parsed.line))
-      : undefined;
-    router.setParams({
-      path: parsed.path,
-      line: lineStr,
-    });
+    // The URL is left alone, as the tab restore below leaves it and for the
+    // same reason: this can run before the navigator has mounted, and
+    // navigating then throws and blanks the app. The state above is what the
+    // Files view, Meld and Isolate read; the next tab, pin or file change
+    // writes it all to the URL.
     // Intentionally react only to nid changes; restoration is a one-shot on entry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nid]);
@@ -1399,7 +1395,11 @@ export default function ChatView() {
       files: compute("files"),
     };
   }, [visibleTabs]);
-  const swipeEnabled = visibleTabs.length === 1;
+  // Not on Files, whose own content is swiped: a long line, a wide table, a
+  // PDF. Its way out is the tab buttons.
+  const swipeEnabled = visibleTabs.length === 1 && visibleTabs[0] !== "files";
+  // The Files view has its own lightbox, open when its path is an image.
+  const [filesLightboxOpen, setFilesLightboxOpen] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   // What the lightbox can step through: every image and video in the
   // narrative, oldest first, including history the chat hasn't loaded. The
@@ -2527,23 +2527,23 @@ export default function ChatView() {
         style={{ flex: 1, overflow: "hidden", position: "relative" }}
         {...(swipeEnabled ? {
           onTouchStart: (e: any) => {
-            const touch = e.nativeEvent;
-            touchStartRef.current = { x: touch.pageX, y: touch.pageY };
+            // A second finger makes it a pinch, not a swipe.
+            touchStartRef.current = e.nativeEvent.touches.length === 1 ? touchPoint(e) : null;
           },
           onTouchMove: (e: any) => {
             if (!touchStartRef.current) return;
-            const touch = e.nativeEvent;
-            const dx = Math.abs(touch.pageX - touchStartRef.current.x);
-            const dy = Math.abs(touch.pageY - touchStartRef.current.y);
+            const at = touchPoint(e);
+            const dx = Math.abs(at.x - touchStartRef.current.x);
+            const dy = Math.abs(at.y - touchStartRef.current.y);
             if (dx > 15 && dx > dy * 1.5 && !swipeLockedRef.current) {
               swipeLockedRef.current = true;
             }
           },
           onTouchEnd: (e: any) => {
             if (!touchStartRef.current) return;
-            const touch = e.nativeEvent;
-            const dx = touch.pageX - touchStartRef.current.x;
-            const dy = touch.pageY - touchStartRef.current.y;
+            const end = touchPoint(e);
+            const dx = end.x - touchStartRef.current.x;
+            const dy = end.y - touchStartRef.current.y;
             touchStartRef.current = null;
             swipeLockedRef.current = false;
             // Don't treat the gesture as a tab swipe if the user was actually
@@ -2559,6 +2559,11 @@ export default function ChatView() {
                 activateTab(CANONICAL_TABS[next]);
               }
             }
+          },
+          // The system took the touch away (an alert, say): no swipe.
+          onTouchCancel: () => {
+            touchStartRef.current = null;
+            swipeLockedRef.current = false;
           },
         } : {})}
       >
@@ -2637,7 +2642,7 @@ export default function ChatView() {
             conn={conn}
             nid={nid}
             active={visibleTabs.includes("terminal")}
-            keyboardActive={activeTab === "terminal" && !showSwitcher && !showTwin && !showUtility && lightboxUrl === null}
+            keyboardActive={activeTab === "terminal" && !showSwitcher && !showTwin && !showUtility && lightboxUrl === null && !filesLightboxOpen}
             agentType={narrativeAgentType}
             role={narrativeRole}
             onAtBottomChange={setTermAtBottom}
@@ -2663,8 +2668,8 @@ export default function ChatView() {
             lineEnd={filesLineEnd}
             active={visibleTabs.includes("files")}
             onPathChange={updateFilesParams}
-            onImagePress={setLightboxUrl}
             onAtBottomChange={setFilesAtBottom}
+            onLightboxChange={setFilesLightboxOpen}
           />
         </View>
       )}

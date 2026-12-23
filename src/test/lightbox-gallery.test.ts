@@ -1,6 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
+  folderGallery,
   galleryPaths,
   galleryPosition,
   mergeGallery,
@@ -37,6 +38,20 @@ describe("galleryPaths", () => {
 
   test("an empty chat is an empty gallery", () => {
     assert.deepEqual(galleryPaths([]), []);
+  });
+});
+
+describe("folderGallery", () => {
+  test("a folder's images and videos, in the listing's own order", () => {
+    assert.deepEqual(folderGallery([
+      { name: "shots.png", is_dir: true }, // a folder, whatever it is called
+      { name: "a.PNG", is_dir: false },
+      { name: "clip.mp4", is_dir: false },
+      { name: "link.png", is_dir: false, link: "a.PNG" },
+      { name: "notes.md", is_dir: false },
+      { name: "song.mp3", is_dir: false },
+      { name: "z.avif", is_dir: false },
+    ]), ["a.PNG", "clip.mp4", "z.avif"]);
   });
 });
 

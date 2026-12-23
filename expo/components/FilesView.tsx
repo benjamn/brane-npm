@@ -11,6 +11,8 @@ import {
 import { buildFuzzyIndex, fuzzyFilterIndex, type FuzzyMatch } from "@/lib/fuzzy";
 import { downloadUrl, downloadNameFor } from "@/lib/download";
 import AudioCard from "./AudioCard";
+import Lightbox from "./Lightbox";
+import { folderGallery, isLightboxFile } from "@shared/lightbox-gallery";
 import { isAudioPayload } from "@shared/payload-inline";
 import { MarkdownContent } from "@/components/Markdown";
 import { CodeView } from "@/components/CodeView";
@@ -31,10 +33,6 @@ const monoFont = Platform.select({ ios: "Menlo", default: "monospace" });
 
 function isMarkdownPath(p: string): boolean {
   return /\.(md|markdown|mdx)$/i.test(p);
-}
-
-function isImagePath(p: string): boolean {
-  return /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(p);
 }
 
 function isPdfPath(p: string): boolean {
@@ -102,22 +100,61 @@ interface FilesViewProps {
   lineEnd?: number;
   active: boolean;
   onPathChange: (path: string, line?: number, lineEnd?: number) => void;
-  onImagePress?: (uri: string) => void;
   onAtBottomChange?: (atBottom: boolean) => void;
+  /** Whether this view has its lightbox up, so the terminal beside it stops
+   *  taking keys. */
+  onLightboxChange?: (open: boolean) => void;
 }
 
 const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView({
   conn,
   nid,
-  path,
+  path: openPath,
   line,
   lineEnd,
   active,
   onPathChange,
-  onImagePress,
   onAtBottomChange,
+  onLightboxChange,
 }, ref) {
   const [data, setData] = useState<FilesResponse | null>(null);
+
+  // An image or a video has no view of its own here: it opens in the
+  // lightbox, over its folder's listing. Which one is open is just the path,
+  // so a link, a reload and Meld all land on it; stepping changes the path
+  // to its neighbor, and closing changes it to the folder. `path`, from here
+  // down, is what the pane itself shows: the folder, then.
+  //
+  // The exceptions need the listing to spot: a folder that is named like an
+  // image, and a link inside an archive, which is shown and never followed.
+  const [notMedia, setNotMedia] = useState<string | null>(null);
+  const mediaPath = isLightboxFile(openPath) ? normalizeRel(openPath) : null;
+  const folder = mediaPath !== null && data?.type === "directory" && normalizeRel(data.path) === dirname(mediaPath)
+    ? data
+    : null;
+  const mediaEntry = folder?.entries.find((e) => joinRel(folder.path, e.name) === mediaPath);
+  const isMedia = mediaPath !== null && notMedia !== mediaPath
+    && !(mediaEntry && (mediaEntry.is_dir || mediaEntry.link !== undefined));
+  useEffect(() => {
+    // Remembered, because the listing that said so is about to be replaced.
+    setNotMedia(isMedia ? null : mediaPath);
+  }, [isMedia, mediaPath]);
+  const path = isMedia ? dirname(mediaPath) : openPath;
+
+  const galleryPathList = useMemo(
+    () => (isMedia && folder ? folderGallery(folder.entries).map((name) => joinRel(folder.path, name)) : []),
+    [isMedia, folder],
+  );
+  const gallery = useMemo(() => galleryPathList.map((p) => filesRawUrl(conn, nid, p)), [conn, nid, galleryPathList]);
+  // Only while the pane shows: the path outlives a switch to another tab.
+  const lightboxUri = isMedia && active ? filesRawUrl(conn, nid, mediaPath) : null;
+  const lightboxOpen = lightboxUri !== null;
+  useEffect(() => { onLightboxChange?.(lightboxOpen); }, [lightboxOpen, onLightboxChange]);
+  const handleLightboxStep = useCallback((uri: string) => {
+    const i = gallery.indexOf(uri);
+    if (i >= 0) onPathChange(galleryPathList[i]);
+  }, [gallery, galleryPathList, onPathChange]);
+  const handleLightboxClose = useCallback(() => onPathChange(path), [path, onPathChange]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Manual refresh: bumping `reloadNonce` re-runs the fetch effect; `refreshing`
@@ -253,12 +290,12 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
   }, [fuzzyIndex]);
 
   // 🔎 is offered for a file brane renders as text — code or markdown — and
-  // nowhere else: an image, a PDF (pdf.js paints canvas; its text layer would
+  // nowhere else: a PDF (pdf.js paints canvas; its text layer would
   // need its own find), or a file too large to display has nothing to search.
   // The hex view is searched by the daemon, over every byte: text, or a run of
   // hex pairs as the bytes they spell.
   const canFind = !!data && data.type === "file" && !data.truncated && (!data.binary || !!data.hex)
-    && !isImagePath(data.path) && !isPdfPath(data.path) && !isAudioPayload(data.path) && findInFileSupported();
+    && !isPdfPath(data.path) && !isAudioPayload(data.path) && findInFileSupported();
   // The view decides the mode; there is no switch. The query survives
   // navigation, so it re-runs in whatever mode the next view dictates —
   // "the same word in the next file" is one navigation.
@@ -475,7 +512,6 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
               lineEnd={lineEnd}
               imageSrcResolver={imageSrcResolver}
               onFilePress={handleFileLinkPress}
-              onImagePress={onImagePress}
             />
             </View>
           )}
@@ -492,6 +528,12 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
         onSeek={find.seek}
         onSubmitFiles={handleSubmitFiles}
         onClose={handleSearchClose}
+      />
+      <Lightbox
+        uri={lightboxUri}
+        gallery={gallery}
+        onNavigate={handleLightboxStep}
+        onClose={handleLightboxClose}
       />
     </View>
   );
@@ -941,7 +983,6 @@ function FileView({
   lineEnd,
   imageSrcResolver,
   onFilePress,
-  onImagePress,
 }: {
   data: Extract<FilesResponse, { type: "file" }>;
   hexDoc: HexDoc | null;
@@ -951,7 +992,6 @@ function FileView({
   lineEnd?: number;
   imageSrcResolver: (src: string) => string | null;
   onFilePress: (relativePath: string) => void;
-  onImagePress?: (uri: string) => void;
 }) {
   if (data.link !== undefined) {
     // A link inside an archive: shown, never followed.
@@ -993,18 +1033,6 @@ function FileView({
         )}
       </View>
     );
-  }
-
-  if (isImagePath(data.path)) {
-    const url = filesRawUrl(conn, nid, data.path);
-    if (Platform.OS === "web") {
-      return (
-        <Pressable role="button" aria-label="Open image" onPress={() => onImagePress?.(url)}>
-          <img src={url} alt={data.path} style={{ maxWidth: "100%", borderRadius: 4, display: "block" }} />
-        </Pressable>
-      );
-    }
-    return <Text style={styles.notice}>Image: {data.path}</Text>;
   }
 
   if (isPdfPath(data.path)) {

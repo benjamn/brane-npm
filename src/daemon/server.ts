@@ -86,7 +86,7 @@ import { revivedContent, restartedContent } from "../shared/narrative-format.js"
 import { parseRecolorSalt } from "../shared/speaker-color.js";
 import { parseSeqModeParam, parseSeqParam } from "../shared/export-selection.js";
 import { payloadResponse } from "./payload-serve.js";
-import { AUDIO_PAYLOAD_MIME, VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
+import { AUDIO_PAYLOAD_MIME, INLINE_PAYLOAD_MIME, VIDEO_PAYLOAD_MIME } from "../shared/payload-inline.js";
 import { galleryPaths } from "../shared/lightbox-gallery.js";
 import { doRun, runHistory } from "../commands/run.js";
 import { runAbsorb, AbsorbInputError, type AbsorbEvent, type AbsorbRequest } from "../absorb/run.js";
@@ -602,6 +602,8 @@ const MIME_TYPES: Record<string, string> = {
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".pdf": "application/pdf",
+  // Every image the app shows, from the table it reads too.
+  ...INLINE_PAYLOAD_MIME,
   // Video the chat plays in place, from the table the app reads too.
   ...VIDEO_PAYLOAD_MIME,
   // Audio the chat and the Files view play on the jukebox, from the same

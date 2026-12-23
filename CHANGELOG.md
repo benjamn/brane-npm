@@ -7,6 +7,26 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.26 - 2026-12-22
+
+Images, videos and PDFs you can zoom properly, and a fix for the
+composer in Chrome on iOS.
+
+- Images and videos in Files open in the lightbox, and you can swipe
+  through a folder of them as you do in chat. Pinch or double-tap an
+  image to zoom, up to its own full resolution; videos zoom by pinch.
+  Images of any size open, and swiping in Files no longer lands you in
+  the terminal
+  ([#739](https://github.com/benjamn/brane/pull/739),
+  [#742](https://github.com/benjamn/brane/pull/742)).
+- Text in a PDF stays sharp when you zoom in
+  ([#743](https://github.com/benjamn/brane/pull/743)).
+- In Chrome on iOS, the composer should no longer open far too high on
+  the screen
+  ([#738](https://github.com/benjamn/brane/pull/738)).
+- Swiping between tabs works in Chromium browsers, not just Safari
+  ([#740](https://github.com/benjamn/brane/pull/740)).
+
 ## 0.3.25 - 2026-12-17
 
 A security release: a modified daemon can no longer run script in the

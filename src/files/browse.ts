@@ -414,7 +414,14 @@ export async function respondWithSource(
   if (rendersFromRaw) {
     return {
       status: 200,
-      json: { ...base, binary: true, truncated: source.size !== null && source.size > MAX_INLINE, content: "" },
+      // No size limit: the browser streams these, and nothing here is read.
+      // A font has no view, so a large one still says so and offers Download.
+      json: {
+        ...base,
+        binary: true,
+        truncated: mime!.startsWith("font/") && source.size !== null && source.size > MAX_INLINE,
+        content: "",
+      },
     };
   }
 
