@@ -26,8 +26,30 @@ interface EventRow {
   content: string | null;
 }
 
+/** Texts in, one vector each out. A parameter where tests need to stand in
+ *  for the model. */
+export type Embed = (texts: string[]) => Promise<Float32Array[]>;
+
 /** Max events to embed per batch (memory bound). */
 const BATCH_SIZE = 64;
+
+/** Max events per request to the embedding worker. It serves requests in
+ *  order, one at a time, and a search's query is one of them: sent whole, a
+ *  batch of long messages held every search up for close to three seconds. */
+const EMBED_SLICE = 8;
+
+/** Embed a batch in slices, so that a search arriving meanwhile gets its turn
+ *  between two of them. */
+export async function embedInSlices(
+  texts: string[],
+  embed: Embed = embedBatch,
+): Promise<Float32Array[]> {
+  const vectors: Float32Array[] = [];
+  for (let i = 0; i < texts.length; i += EMBED_SLICE) {
+    vectors.push(...(await embed(texts.slice(i, i + EMBED_SLICE))));
+  }
+  return vectors;
+}
 
 /**
  * Cooperative-scheduling bounds for `resolvePendingTraces`. The resolver runs
@@ -183,6 +205,17 @@ export async function resolvePendingTraces(
   return updates.length;
 }
 
+function toChunks(events: EventRow[], vectors: Float32Array[]): EmbeddedChunk[] {
+  return events.map((e, i) => ({
+    id: `${e.narrative_id}-${e.seq}`,
+    narrative_id: e.narrative_id,
+    seq: e.seq,
+    content: e.content!,
+    time: e.time,
+    vector: vectors[i],
+  }));
+}
+
 /**
  * Run incremental indexing across all narratives in brane.db.
  *
@@ -193,6 +226,7 @@ export async function runIndex(
   db: Database.Database,
   rebuild: boolean,
   signal?: AbortSignal,
+  embed: Embed = embedBatch,
 ): Promise<IndexStats> {
   initMemorySchema(db);
 
@@ -253,16 +287,9 @@ export async function runIndex(
       if (signal?.aborted) break;
       const batch = events.slice(i, i + BATCH_SIZE);
       const texts = batch.map((e) => e.content!);
-      const vectors = await embedBatch(texts);
+      const vectors = await embedInSlices(texts, embed);
 
-      const chunks: EmbeddedChunk[] = batch.map((e, j) => ({
-        id: `${e.narrative_id}-${e.seq}`,
-        narrative_id: e.narrative_id,
-        seq: e.seq,
-        content: e.content!,
-        time: e.time,
-        vector: vectors[j],
-      }));
+      const chunks = toChunks(batch, vectors);
 
       upsertChunks(db, chunks);
       totalChunks += chunks.length;
@@ -278,6 +305,54 @@ export async function runIndex(
     chunks_created: totalChunks,
     traces_resolved: tracesResolved,
   };
+}
+
+/** How long a search will wait for its narrative to be indexed. */
+export const CATCH_UP_BUDGET_MS = 400;
+
+/** Events per step of that. Embedding is one queue, so the search's own query
+ *  waits behind a whole step: small ones keep the wait near the budget. */
+const CATCH_UP_STEP = 4;
+
+/**
+ * Index one narrative's pending events, so a search of it can find what was
+ * said since the last background pass (up to five minutes ago).
+ *
+ * A search waits on this, so it works in small steps, oldest first, and stops
+ * when the budget is spent. Each step is kept, so what is left over is less
+ * for the next search or the background pass. Resolves to the number of
+ * chunks indexed.
+ *
+ * Never run it beside a pass: each reads the cursor, waits on the embedder,
+ * then writes, so both would store the same events, count their words twice
+ * and leave the cursor wherever the slower one put it. The daemon reaches it
+ * only through its indexing queue (`indexingQueue`, `daemon/server.ts`).
+ */
+export async function catchUpNarrative(
+  db: Database.Database,
+  narrativeId: string,
+  embed: Embed = embedBatch,
+  budgetMs: number = CATCH_UP_BUDGET_MS,
+  signal?: AbortSignal,
+): Promise<number> {
+  initMemorySchema(db);
+  const next = db.prepare(
+    `SELECT narrative_id, seq, time, type, content
+     FROM events
+     WHERE narrative_id = ? AND seq > ? AND content IS NOT NULL AND content != ''
+     ORDER BY seq ASC
+     LIMIT ?`,
+  );
+  const deadline = Date.now() + budgetMs;
+  let indexed = 0;
+  do {
+    const events = next.all(narrativeId, getLastIndexedSeq(db, narrativeId), CATCH_UP_STEP) as EventRow[];
+    if (events.length === 0) break;
+    upsertChunks(db, toChunks(events, await embed(events.map((e) => e.content!))));
+    setLastIndexedSeq(db, narrativeId, events[events.length - 1].seq);
+    indexed += events.length;
+  } while (Date.now() < deadline && !signal?.aborted);
+  return indexed;
 }
 
 /**

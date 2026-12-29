@@ -44,9 +44,13 @@ workable with a screen reader and a keyboard:
   A bubble's timestamp button is named by its visible time, since a name
   that omits the visible text fails `label-content-name-mismatch`.
 - **Toggles keep one name.** The pin 📌 is always "Pin Chat" and says its
-  state with `aria-pressed`; the search 🔬 is always "Search narratives" with
-  `aria-expanded`; the 🎹 is "On-screen keyboard" with `aria-pressed`. A
-  label that flips under a pressed toggle says the state twice.
+  state with `aria-pressed`; the 🎹 is "On-screen keyboard" with `aria-pressed`. A
+  label that flips under a pressed toggle says the state twice. The list
+  page's 🦠 is "List menu" and a narrative's is "Narrative menu", with
+  `aria-expanded`, and either is "Close search", with no state, while search
+  has replaced it with the 🔬: a different button.
+- **The Gates switches are `<button role="switch">`**, not
+  `Pressable`s: RNW renders that role as a `<div>` that ignores Space.
 - **The fold rows in the Spawn dialog are a `radiogroup`** of `role="radio"`
   with `aria-checked`.
 - **The terminal's on-screen keys are named.** Each key `<div>` is

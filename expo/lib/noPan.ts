@@ -83,13 +83,18 @@ export function installNoPan(): void {
       const cs = getComputedStyle(el);
       chain.push(scrollBoxOf({
         overflowY: cs.overflowY,
+        overscrollBehaviorY: cs.overscrollBehaviorY,
         reversed: cs.display.includes("flex") && cs.flexDirection === "column-reverse",
         scrollTop: el.scrollTop,
         clientHeight: el.clientHeight,
         scrollHeight: el.scrollHeight,
       }));
     }
-    if (!dragAllowed(dx, dy, chain)) e.preventDefault();
+    // A focused text field counts as keyboard up as well: some browsers shrink
+    // both viewports for the keyboard, and then the heights alone can't tell.
+    const active = document.activeElement as HTMLInputElement | null;
+    const kbUp = keyboardUp() || (!!active && isTextEntry(active));
+    if (!dragAllowed(dx, dy, chain, kbUp)) e.preventDefault();
   }, { passive: false, capture: true });
 
   // The focus pan: a tap on a text field focuses it ourselves, with

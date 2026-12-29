@@ -76,7 +76,7 @@ kubectl wait, tail -f with --until), or put the loop inside it:
                         It detaches and returns at once (no background job), runs
                         for up to 7d unless --timeout says less, and keeps writing
                         to your narrative when you are not running. Lines close
-                        together are one event; 20 wakes in an hour mute it:
+                        together are one event:
   brane watch --ongoing --until '^(MERGED|CLOSED)' -- sh -c 'while :; do <status>; sleep 60; done'
 
 brane watch resume <id> runs an ended watch's command again, in the same
@@ -522,7 +522,6 @@ export class WakeQueue {
   private dropped = 0;
   private batch = 0;
   private sending: WatchWake | null = null;
-  muted = false;
 
   /** `lastWoke`: the line a resumed watch last woke on. */
   constructor(lastWoke: string | null = null) {
@@ -536,7 +535,6 @@ export class WakeQueue {
       const key = line.text.slice(0, WAKE_COMPARE_CHARS);
       if (key === this.prev) continue;
       this.prev = key;
-      if (this.muted) continue;
       news = true;
       this.pending.push(line);
       if (this.pending.length > WAKE_LINES) {
@@ -550,7 +548,7 @@ export class WakeQueue {
   /** The batch to send now: the one still unanswered, else what is pending. */
   next(): WatchWake | null {
     if (this.sending) return this.sending;
-    if (this.muted || this.pending.length === 0) return null;
+    if (this.pending.length === 0) return null;
     this.sending = {
       batch: ++this.batch,
       lines: this.pending.map((l) => ({ ...l, text: l.text.slice(0, WAKE_COMPARE_CHARS) })),
@@ -562,12 +560,8 @@ export class WakeQueue {
     return this.sending;
   }
 
-  accepted(muted: boolean): void {
+  accepted(): void {
     this.sending = null;
-    if (!muted) return;
-    this.muted = true;
-    this.pending = [];
-    this.dropped = 0;
   }
 
   /** What the end's report carries: everything not yet accepted, less the
@@ -661,10 +655,12 @@ interface EndedAnswer {
 }
 
 /** One request with the watch's secret and nothing else: never the
- *  agent's token, which a revive will have revoked. */
-async function watchCall(
+ *  agent's token, which a revive will have revoked. The secret is all these
+ *  routes ask for, so a daemon without its socket is reached over loopback
+ *  TCP. */
+export async function watchCall(
   endpoint: DaemonEndpoint,
-  armed: Armed,
+  armed: Pick<Armed, "id" | "secret">,
   route: "output" | "wake" | "finish" | "hold",
   body?: unknown,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
@@ -673,6 +669,7 @@ async function watchCall(
     `/api/watches/${armed.id}/${route}`,
     {
       method: route === "hold" ? "GET" : "POST",
+      selfAuthenticated: true,
       headers: {
         "X-Brane-Watch-Secret": armed.secret,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -832,7 +829,7 @@ async function runArmedWatch(endpoint: DaemonEndpoint, armed: Armed): Promise<nu
       // Anything else but a 5xx would be answered the same again.
       if (status < 500) {
         retry = false;
-        wakes.accepted(data.muted === true);
+        wakes.accepted();
         tail.told();
       }
     } catch {}
@@ -1044,7 +1041,7 @@ export function formatWatchListing(listing: WatchListing): string {
   else {
     lines.push("Running:");
     for (const w of listing.running) {
-      lines.push(`  ${name(w)}  ${w.narrative}  for ${ago(w.armed_at as number)}${w.ongoing ? `, ongoing, ${w.wakes} wakes${w.muted_at ? " (muted)" : ""}` : ""}  ${w.command}`);
+      lines.push(`  ${name(w)}  ${w.narrative}  for ${ago(w.armed_at as number)}${w.ongoing ? `, ongoing, ${w.wakes} wakes` : ""}  ${w.command}`);
     }
   }
   if (listing.recent.length > 0) {

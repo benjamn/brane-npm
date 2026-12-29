@@ -187,7 +187,8 @@ const TOOLS: McpToolDefinition[] = [
     name: "whoami",
     description:
       "Get your narrative ID, brane ID, fold directory, agent type, and role, and the directory brane is installed in " +
-      "(`install_dir`), where its own documentation lives, and the watches you have running (`brane watch`), if any.",
+      "(`install_dir`), where its own documentation lives, the watches you have running (`brane watch`), if any, " +
+      "and your `gates`: how far the operator lets you read, search and narrate into other narratives.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -196,7 +197,7 @@ const TOOLS: McpToolDefinition[] = [
   {
     name: "revive",
     description:
-      "Restart a dead agent session. Idempotent — if already running, optionally delivers a prompt.",
+      "Restart a dead agent session. Idempotent — if already running, optionally delivers a prompt. An archived narrative is refused: only the operator restarts one.",
     inputSchema: {
       type: "object",
       properties: {

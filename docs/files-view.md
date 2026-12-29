@@ -34,6 +34,30 @@ it byte by byte (`src/test/files-browse.test.ts`, which needs no `zip` or
 | `.tar`, `.tar.gz`/`.tgz`, `.tar.br`, `.tar.zst` (Node ≥ 22.15) | A folder | `src/files/tar.ts` |
 | `.gz`, `.br`, `.zst` | What they compress, named by what's inside | `archiveFormatFor` |
 
+### Sorting a folder
+
+A listing has room for one metadata column, so the sort decides what it
+shows: an age when sorting by Time, a size otherwise. The control sits in
+the breadcrumb bar over that column and names the current sort (`Name ↑`).
+Its menu (`FileSortMenu`, a `ContextMenu` whose items keep it open) has a row
+each for Name, Size and Time; tapping the current row flips its order.
+The daemon always sends name order, and the app re-sorts what it already has
+(`sortEntries`, `src/shared/file-sort.ts`, pinned by
+`src/test/file-sort.test.ts`).
+
+- **Folders lead by name and by size, and mix with files by date.** A folder
+  shows its own modification time, which changes only when something directly
+  inside it is added, removed or renamed, never when a file in it is edited
+  in place. Grouped first, those dates would sit above the file just written.
+  The newest time anywhere beneath a folder would say more, and cost a walk of
+  the subtree for every listing.
+- **What an entry doesn't know goes last**, in both directions: a `.gz`
+  member's size, the date of an archive folder that has none.
+- **One choice for every folder, kept on the device** (`expo/lib/fileSort.ts`,
+  `localStorage`), so it is not in the URL and doesn't travel with Isolate or
+  Meld.
+- The lightbox steps through a folder in the order the listing shows.
+
 ### Images and videos open in the lightbox
 
 There is no inline view of an image or a video, so there is one way to look

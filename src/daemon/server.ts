@@ -62,8 +62,23 @@ import { approvalRequest, approvalScopeFrom, approveProtocolRoute, protocolAppro
 import { TokenRing, type AuthResult, type TokenRecord } from "./token-ring.js";
 import { signalEventFields, signalStanding } from "./signal-source.js";
 import { AGENT_LOOPBACK_REFUSAL, AGENT_REVIVE_REFUSAL, agentRefusal, agentReviveRefusal } from "./agent-scope.js";
+import {
+  GateRefused,
+  agentGateRouteRefusal,
+  capChildGates,
+  gateRefusal,
+  gateSummary,
+  listGatesRoute,
+  reviveRefusal,
+  searchBranes,
+  searchReach,
+  setGateRoute,
+  spawnRefusal,
+  type SearchReach,
+} from "./agent-gates.js";
+import { takeDefaults, takeDefaultsOnReconnect } from "../db/gates.js";
 import { WatchHub, parseWatchId } from "./watch-routes.js";
-import { DEFAULT_MAX_RUNNING_WATCHES, DEFAULT_MAX_WAKES_PER_HOUR, resumableWatches, runningWatches, watchSummary } from "../db/watches.js";
+import { DEFAULT_MAX_RUNNING_WATCHES, resumableWatches, runningWatches, watchSummary } from "../db/watches.js";
 import {
   FREE_CONTROL_MESSAGES,
   FREE_TERMINAL_MESSAGES,
@@ -73,7 +88,7 @@ import {
   classifyRoute,
   type VerificationRefusal,
 } from "./verification-gate.js";
-import { archiveRefusal } from "./archive-gate.js";
+import { archiveRefusal, markRunning } from "./archive-gate.js";
 import { DbTokenStore, bootstrapTokens, legacyTokenWarning, parseTokenHashes, liveAgentTokenId, mintAgentToken, recordLauncher, settleAgentLaunch, verifyAgentToken } from "../db/tokens.js";
 import { BridgeLiveness } from "./bridge-liveness.js";
 import { SESSION_ENDED_REASON, SESSION_REPLACED_REASON, WS_CLOSE_TOKEN_ROTATED } from "../shared/token-rotation.js";
@@ -95,10 +110,10 @@ import { registerFold, FoldRegistrationError } from "../folds.js";
 import { getAgentAdapter, sumCostReadings, type CostReading, type UsageEntriesReading } from "../agents.js";
 import { repriceLedger } from "../cost/reprice.js";
 import { initMemorySchema, searchHybrid } from "../memory/storage.js";
-import { narrativeMatchRanges } from "../memory/match-ranges.js";
+import { searchRoute } from "./search-route.js";
 import { listWiki, locatePage, readWiki, readWikiSection, searchWiki, type WikiSource } from "../memory/wiki.js";
 import { disposeEmbeddingModel, embedText, preloadEmbeddingModel } from "../memory/embeddings.js";
-import { runIndex, hasUnindexedEvents, type IndexStats } from "../memory/index.js";
+import { runIndex, catchUpNarrative, hasUnindexedEvents, type Embed, type IndexStats } from "../memory/index.js";
 import { parseDuration, timeSince } from "../commands/memory.js";
 import { getTlsCertPath, getTlsKeyPath } from "../commands/certify.js";
 import { inspectCert } from "../tls.js";
@@ -245,9 +260,9 @@ export function reviveNarrative(
     // Self-heal: if the DB says `ended` but tmux is actually alive, a prior
     // status-transition path (MCP close, capture error, etc.) marked this
     // narrative dead prematurely. Correct the record so the UI can reconnect.
-    if (narrative.status === "ended") {
-      db.prepare("UPDATE narratives SET status = 'active' WHERE id = ?").run(nid);
-      if (_serverControlClients) broadcastStatus(_serverControlClients, nid, "active");
+    const unarchived = markRunning(db, nid);
+    if ((unarchived || narrative.status === "ended") && _serverControlClients) {
+      broadcastStatus(_serverControlClients, nid, "active");
     }
     return { status: "already_running", nid, agent: narrative.agent_type };
   }
@@ -294,7 +309,7 @@ export function reviveNarrative(
       throw new Error(`Failed to restart command: ${err}`);
     }
 
-    db.prepare("UPDATE narratives SET status = 'active' WHERE id = ?").run(nid);
+    if (markRunning(db, nid) && _serverControlClients) broadcastStatus(_serverControlClients, nid, "active");
     appendEvent(db, nid, "restarted", { content: restartedContent(command) });
 
     return { status: "revived", nid, agent: narrative.agent_type };
@@ -424,7 +439,9 @@ export function reviveNarrative(
 
   // The new session may be on another tmux server than the last one; its first
   // bridge records which (bridge-liveness.ts).
-  db.prepare("UPDATE narratives SET status = 'active', tmux_server_pid = NULL WHERE id = ?").run(nid);
+  db.prepare("UPDATE narratives SET tmux_server_pid = NULL WHERE id = ?").run(nid);
+  if (markRunning(db, nid) && _serverControlClients) broadcastStatus(_serverControlClients, nid, "active");
+  takeDefaults(db, nid);
   // The launch runs under a daemon-minted id — record it so the row tracks the
   // session the pane is actually running (the old id names the dead
   // predecessor, or a still-live original in the fork case).
@@ -1563,8 +1580,6 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     logDir: join(getBraneDir(), "watches"),
     enabled: () => getConfig("watch.enabled", db) !== "false",
     maxRunning: () => numericConfig(getConfig("watch.max_running", db), DEFAULT_MAX_RUNNING_WATCHES, "watch.max_running"),
-    maxWakesPerHour: () =>
-      numericConfig(getConfig("watch.max_wakes_per_hour", db), DEFAULT_MAX_WAKES_PER_HOUR, "watch.max_wakes_per_hour"),
   });
   watches.start();
 
@@ -1787,6 +1802,16 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     if (agentRefused) {
       sendJson(res, 403, { error: agentRefused });
       return;
+    }
+    // The route is open to agents; whether this agent's gates reach what
+    // it names is a second question (src/daemon/agent-gates.ts).
+    if (auth.record.kind === "agent" && auth.record.ownerNid) {
+      const closed = agentGateRouteRefusal(db, auth.record.ownerNid, req.method ?? "GET", path);
+      if (closed) {
+        console.warn(`[gates] ${auth.record.ownerNid}: ${req.method} ${path} refused`);
+        sendJson(res, 403, { error: closed });
+        return;
+      }
     }
     // The verification gate: free routes pass; an act needs a verified
     // device token. Never 401, which the app reads as "signed out".
@@ -2775,6 +2800,16 @@ export async function startServer(config: DaemonConfig): Promise<void> {
           }
           if (extra_args.length > 0) extraArgs = extra_args;
         }
+        // An agent's spawn: which agent tool, and for a twin whether it may
+        // read what it continues from (src/daemon/agent-gates.ts). The
+        // route itself already needed `narrative.create`.
+        if (auth.record.kind === "agent" && auth.record.ownerNid) {
+          const closed = spawnRefusal(db, auth.record.ownerNid, { agent, re });
+          if (closed) {
+            sendJson(res, 403, { error: closed });
+            return;
+          }
+        }
         await ensureTmux();
         // Start at the requesting viewer's grid when it sent one: a session
         // resized right after launch redraws at each width, and the stale
@@ -2782,6 +2817,10 @@ export async function startServer(config: DaemonConfig): Promise<void> {
         const terminalSize = parseTerminalSize(terminal_size) ?? lastTerminalSize ?? undefined;
         const result = doSpawn({ db, agent, role, model, re, foldPath: fold_path, extraArgs, terminalSize });
         recordLauncher(db, result.narrativeId, auth.record.id);
+        // A session an agent starts reaches no further than that agent does.
+        if (auth.record.kind === "agent" && auth.record.ownerNid) {
+          capChildGates(db, auth.record.ownerNid, result.narrativeId);
+        }
         const connectedNids = mcpConnectedNids(mcpClients);
         sendJson(res, 200, {
           narrative: {
@@ -2843,6 +2882,16 @@ export async function startServer(config: DaemonConfig): Promise<void> {
       parseBody(req).then(async (body) => {
         const { prompt, no_prompt, agent } = body ? JSON.parse(body) : {} as Record<string, unknown>;
         try {
+          // An agent's revive: which agent tool it launches, and whether it
+          // continues as a new narrative. The route itself already needed
+          // `foreign.revive` to reach `nid`.
+          if (auth.record.kind === "agent" && auth.record.ownerNid) {
+            const closed = reviveRefusal(db, auth.record.ownerNid, nid, agent as string | undefined);
+            if (closed) {
+              sendJson(res, 403, { error: closed });
+              return;
+            }
+          }
           await ensureTmux();
           const result = reviveNarrative(db, nid, {
             prompt: prompt as string,
@@ -2852,6 +2901,12 @@ export async function startServer(config: DaemonConfig): Promise<void> {
           });
           // The narrative actually launched: an agent switch continues as a new one.
           recordLauncher(db, result.nid ?? nid, auth.record.id);
+          // An agent switch continues as a new narrative, which an agent
+          // may not hand more than it holds. One revived in place keeps
+          // the gates it had.
+          if (auth.record.kind === "agent" && auth.record.ownerNid && result.nid && result.nid !== nid) {
+            capChildGates(db, auth.record.ownerNid, result.nid);
+          }
           sendJson(res, 200, result);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -3255,45 +3310,11 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     // Route: POST /api/search
     if (path === "/api/search" && req.method === "POST") {
       parseBody(req).then(async (body) => {
-        const { query, limit, brane_ids } = JSON.parse(body);
-        if (!query) {
-          sendJson(res, 400, { error: "query is required" });
-          return;
-        }
-
-        initMemorySchema(db);
-
-        const queryVector = await embedText(query);
-        const results = searchHybrid(db, queryVector, query, limit ?? 10, brane_ids);
-        // Where each hit matched, so the app can mark it in the snippet. The
-        // MCP tool leaves these out: an agent reads the whole content anyway.
-        const matches = narrativeMatchRanges(db, query, results);
-
-        // Collect unique narrative IDs and fetch their metadata
-        const nids = [...new Set(results.map((r) => r.narrative_id))];
-        const connectedNids = mcpConnectedNids(mcpClients);
-        const narrativeMap = new Map<string, NarrativeRow>();
-        for (const nid of nids) {
-          const row = db.prepare("SELECT * FROM narratives WHERE id = ?").get(nid) as NarrativeRow | undefined;
-          if (row) narrativeMap.set(nid, row);
-        }
-
-        sendJson(res, 200, {
-          query,
-          results: results.map((r) => ({
-            narrative_id: r.narrative_id,
-            seq: r.seq,
-            content: r.content,
-            score: Math.round(r.score * 100) / 100,
-            matches: matches.get(`${r.narrative_id}:${r.seq}`) ?? [],
-          })),
-          narratives: nids
-            .filter((nid) => narrativeMap.has(nid))
-            .map((nid) => {
-              const n = narrativeMap.get(nid)!;
-              return { ...n, mcp_connected: connectedNids.has(nid) };
-            }),
-        });
+        sendAnswer(res, await searchRoute(db, JSON.parse(body), {
+          embed: embedText,
+          catchUp: memoryIndexer?.catchUp,
+          connected: () => mcpConnectedNids(mcpClients),
+        }));
       }).catch((err) => {
         sendJson(res, 500, { error: String(err) });
       });
@@ -3305,6 +3326,26 @@ export async function startServer(config: DaemonConfig): Promise<void> {
     // names exist — the chat linkifier only links commands that resolve.
     // `?nid=` scopes it to that narrative's fold, through the same resolver its
     // `read_protocol` uses, so the chat links exactly what the agent can read.
+    // Route: GET /api/gates — agent gates: the vocabulary and the live
+    // rows, or with `?subject=` one subject's, and for a narrative what its
+    // gates resolve to (docs/agent-gates.md).
+    if (path === "/api/gates" && req.method === "GET") {
+      sendAnswer(res, listGatesRoute(db, url.searchParams));
+      return;
+    }
+
+    // Route: POST /api/gates — set one. A device's act only: an agent's
+    // token never reaches here (AGENT_ROUTES), and this account's shell is
+    // refused, since every agent can reach the socket too.
+    if (path === "/api/gates" && req.method === "POST") {
+      parseBody(req).then((body) => {
+        sendAnswer(res, setGateRoute(db, auth.record, body, url.searchParams));
+      }).catch((err) => {
+        sendJson(res, 400, { error: String(err) });
+      });
+      return;
+    }
+
     if (path === "/api/protocols" && req.method === "GET") {
       sendJson(res, 200, listProtocols(protocolLibraryFor(db, url.searchParams.get("nid")), toPortablePath));
       return;
@@ -5519,6 +5560,8 @@ interface MemoryIndexerHandle {
   interval: NodeJS.Timeout;
   /** Signal shutdown to the active indexing pass; cooperative cancel. */
   abort(): void;
+  /** Index what one narrative has pending, ahead of a search from inside it. */
+  catchUp(nid: string): Promise<number>;
   /** Resolves once any currently-running indexing pass completes. */
   inflight(): Promise<void>;
   /** Run a pass on demand (`POST /api/memory/index`). Waits for any inflight
@@ -5564,14 +5607,42 @@ export function singleFlight<A, T>(
   };
 }
 
+/** Everything that writes the memory index, one at a time: the passes over
+ *  every narrative, and the short catch-up before a search from inside one.
+ *  Overlapping, they would index the same events twice (`catchUpNarrative`).
+ *  Exported for `src/test/indexing-queue.test.ts`. */
+export function indexingQueue(db: Database.Database, signal: AbortSignal, embed?: Embed) {
+  const flight = singleFlight<() => Promise<unknown>, unknown>((job) => job());
+  let catching: { nid: string; run: Promise<number> } | null = null;
+  return {
+    /** A pass. It waits its turn, behind a catch-up too. */
+    run: (rebuild: boolean) => flight.run(() => runIndex(db, rebuild, signal, embed)) as Promise<IndexStats>,
+    /** Index what one narrative has pending, for a search that is waiting on
+     *  it. Never queues: with something else running the search goes ahead
+     *  without, except that searches from one burst of typing share a run. */
+    catchUp: (nid: string): Promise<number> => {
+      if (catching?.nid === nid) return catching.run;
+      if (flight.busy() || signal.aborted) return Promise.resolve(0);
+      const run = (flight.run(() => catchUpNarrative(db, nid, embed, undefined, signal)) as Promise<number>)
+        .finally(() => { catching = null; });
+      catching = { nid, run };
+      return run;
+    },
+    /** Whether a pass is running. A catch-up doesn't count: a tick that gave
+     *  way to one would cost every other narrative five minutes. */
+    passing: () => flight.busy() && !catching,
+    inflight: flight.inflight,
+  };
+}
+
 function startMemoryIndexer(db: Database.Database): MemoryIndexerHandle {
   const controller = new AbortController();
-  const flight = singleFlight((rebuild: boolean) => runIndex(db, rebuild, controller.signal));
+  const queue = indexingQueue(db, controller.signal);
   const tick = () => {
-    if (flight.busy()) return;
+    if (queue.passing()) return;
     if (controller.signal.aborted) return;
     if (!hasUnindexedEvents(db)) return;
-    flight.run(false).catch((err) => {
+    queue.run(false).catch((err) => {
       console.error("background memory indexing failed:", err);
     });
   };
@@ -5579,8 +5650,9 @@ function startMemoryIndexer(db: Database.Database): MemoryIndexerHandle {
   return {
     interval: setInterval(tick, 5 * 60 * 1000),
     abort: () => controller.abort(),
-    inflight: flight.inflight,
-    run: flight.run,
+    catchUp: queue.catchUp,
+    inflight: queue.inflight,
+    run: queue.run,
   };
 }
 
@@ -5928,6 +6000,7 @@ function handleMcpBridgeSocket(
   crushSampler.armFor(client.agentType);
   copilotSampler.armFor(client.agentType);
   codexSampler.armFor(client.agentType);
+  takeDefaultsOnReconnect(db, boundNid);
   db.prepare("UPDATE narratives SET status = 'active' WHERE id = ?").run(boundNid);
   // agent_session_id — the narrative's *current* session pointer — is owned by
   // the daemon (written at spawn / revive-fork from a uuid it minted itself). The
@@ -6339,6 +6412,9 @@ export function whoamiResult(
       role: row.role ?? undefined,
     }),
     install_dir: resolve(installDir),
+    // How far this narrative reaches into the rest of brane
+    // (docs/agent-gates.md), so an agent knows before it is refused.
+    gates: gateSummary(db, narrativeId),
     // Absent when there are none, so a brane with no mentions in play
     // gets the response it always did.
     ...(recent.length > 0 && { mentions: recent }),
@@ -6431,6 +6507,8 @@ function handleMcpToolCall(
       }
       case "revive": {
         try {
+          const closed = reviveRefusal(db, client.narrativeId, args.session as string, args.agent as string | undefined);
+          if (closed) throw new GateRefused(closed);
           const result = reviveNarrative(db, args.session as string, {
             prompt: args.prompt as string | undefined,
             no_prompt: args.no_prompt as boolean | undefined,
@@ -6438,6 +6516,7 @@ function handleMcpToolCall(
             // Every MCP client is an agent: a spawned session or an external.
             byAgent: true,
           });
+          if (result.nid && result.nid !== args.session) capChildGates(db, client.narrativeId, result.nid);
           sendToolResult(client.ws, callId, result);
         } catch (err) {
           sendToolError(client.ws, callId, err instanceof Error ? err.message : String(err));
@@ -6467,22 +6546,23 @@ function handleMcpToolCall(
       }
       case "narrative_search": {
         // Scope search to requested branes, falling back to caller's brane
-        const searchBranes = resolveBraneIds(db, args, client.narrativeId);
-        startNarrativeSearch(client.ws, db, callId, args, searchBranes);
+        const reach = searchReach(db, client.narrativeId);
+        const within = searchBranes(reach, resolveBraneIds(db, args, client.narrativeId));
+        if ("refused" in within) throw new GateRefused(within.refused);
+        startNarrativeSearch(client.ws, db, callId, args, within.branes, reach);
         break;
       }
       case "narrative_info": {
         // Scope browse mode to requested branes, falling back to caller's brane
-        const infoBranes = resolveBraneIds(db, args, client.narrativeId);
-        sendToolResult(client.ws, callId, handleNarrativeInfo(db, args, mcpConnectedNids(mcpClients), infoBranes));
+        sendToolResult(client.ws, callId, narrativeInfoFor(db, client.narrativeId, args, mcpConnectedNids(mcpClients)));
         break;
       }
       case "list_peers": {
-        sendToolResult(client.ws, callId, handleListPeers(db, client.narrativeId, args));
+        sendToolResult(client.ws, callId, handleListPeers(db, client.narrativeId, args, searchReach(db, client.narrativeId)));
         break;
       }
       case "list_branes": {
-        sendToolResult(client.ws, callId, handleListBranes(db, client.narrativeId));
+        sendToolResult(client.ws, callId, handleListBranes(db, client.narrativeId, searchReach(db, client.narrativeId)));
         break;
       }
       case "list_wiki": {
@@ -6519,7 +6599,8 @@ function handleMcpToolCall(
         sendToolError(client.ws, callId, `Unknown tool: ${tool}`);
     }
   } catch (err) {
-    sendToolError(client.ws, callId, String(err));
+    // A closed gate is its own whole message, not "Error: …".
+    sendToolError(client.ws, callId, err instanceof GateRefused ? err.message : String(err));
   }
 }
 
@@ -6581,6 +6662,49 @@ export function toolFlag(raw: unknown, fallback: boolean): boolean {
   if (raw === true || raw === "true") return true;
   if (raw === false || raw === "false") return false;
   return fallback;
+}
+
+/** Why a read through these cursors is refused, or null: every narrative
+ *  they name other than the caller's own needs `foreign.read` to reach it.
+ *  One refusal fails the whole read, naming the narrative, so an agent is
+ *  never handed a partial answer that looks complete. */
+export function cursorReadRefusal(
+  db: Database.Database,
+  selfNarrativeId: string,
+  cursorSets: Array<Record<string, number> | undefined>,
+): string | null {
+  for (const cursors of cursorSets) {
+    if (!cursors) continue;
+    for (const key of Object.keys(cursors)) {
+      const refused = gateRefusal(db, selfNarrativeId, "foreign.read", resolveNarrativeId(key, selfNarrativeId));
+      if (refused) return refused;
+    }
+  }
+  return null;
+}
+
+/** `narrative_info` for an agent, within its gates. Naming narratives is a
+ *  read by id (`foreign.read`), and one out of reach fails the call;
+ *  browsing is a search (`foreign.search`), limited to the branes and
+ *  narratives it may find. */
+export function narrativeInfoFor(
+  db: Database.Database,
+  callerNid: string,
+  args: Record<string, unknown>,
+  connectedNids: Set<string>,
+): unknown {
+  if (args.nid !== undefined) {
+    const nids = Array.isArray(args.nid) ? (args.nid as string[]) : [args.nid as string];
+    for (const nid of nids) {
+      const refused = gateRefusal(db, callerNid, "foreign.read", nid);
+      if (refused) throw new GateRefused(refused);
+    }
+    return handleNarrativeInfo(db, args, connectedNids, resolveBraneIds(db, args, callerNid));
+  }
+  const reach = searchReach(db, callerNid);
+  const within = searchBranes(reach, resolveBraneIds(db, args, callerNid));
+  if ("refused" in within) throw new GateRefused(within.refused);
+  return handleNarrativeInfo(db, args, connectedNids, within.branes, reach.nids);
 }
 
 export function narrateWaitCursor(
@@ -6645,9 +6769,20 @@ export function handleMcpNarrate(
   const beforeCursors = normalizeCursors(args.before, "before");
   const tailCursors = normalizeCursors(args.tail, "tail");
   const isForeign = targetNarrative !== selfNarrativeId;
-  if (isForeign && !db.prepare("SELECT 1 FROM narratives WHERE id = ?").get(targetNarrative)) {
-    return { error: `Unknown narrative: ${targetNarrative}` };
+  if (isForeign) {
+    // The gate before the lookup: a narrative out of reach is refused the
+    // same way whether or not it exists.
+    const closed = gateRefusal(db, selfNarrativeId, "foreign.narrate", targetNarrative);
+    if (closed) return { error: closed };
+    if (!db.prepare("SELECT 1 FROM narratives WHERE id = ?").get(targetNarrative)) {
+      return { error: `Unknown narrative: ${targetNarrative}` };
+    }
   }
+  // Cursors read: each foreign narrative named in one needs `foreign.read`.
+  // Checked here, before the first write, so a narration is never posted
+  // and then answered with a refusal.
+  const unreadable = cursorReadRefusal(db, selfNarrativeId, [afterCursors, beforeCursors, tailCursors]);
+  if (unreadable) return { error: unreadable };
 
   // Store metadata if provided. `agent_session_id` is deliberately NOT written
   // here: it is owned by the daemon (minted at spawn / revive-fork), never by a
@@ -6713,7 +6848,12 @@ export function handleMcpNarrate(
     // included, once there is something to return.
     const after: Record<string, number> = {};
     for (const [key, value] of Object.entries(wait.after)) {
-      after[key] = value ?? getMaxSeq(db, resolveNarrativeId(key, selfNarrativeId));
+      const nid = resolveNarrativeId(key, selfNarrativeId);
+      // Narrating into a narrative waits on it too, by default, when the
+      // caller may read it; one it may write to and not read is left out
+      // of the wait instead of failing a narration already posted.
+      if (value === undefined && gateRefusal(db, selfNarrativeId, "foreign.read", nid)) continue;
+      after[key] = value ?? getMaxSeq(db, nid);
     }
     return {
       nid: targetNarrative,
@@ -6791,6 +6931,14 @@ export function startMcpListen(
   const beforeCursors = normalizeCursors(args.before, "before");
   const tailCursors = normalizeCursors(args.tail, "tail");
   const cursors = afterCursors;
+  // A narrate that parks here checked its cursors before it wrote.
+  const unreadable = narrateWait
+    ? null
+    : cursorReadRefusal(db, client.narrativeId, [afterCursors, beforeCursors, tailCursors]);
+  if (unreadable) {
+    sendToolError(client.ws, callId, unreadable);
+    return;
+  }
 
   const emptyEvents = (): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
@@ -6802,6 +6950,16 @@ export function startMcpListen(
     waitedMs: number,
     timedOut: boolean,
   ) => {
+    // Asked again at the moment of answering: a gate can be withdrawn
+    // while this call is parked, and what arrived since must not be handed
+    // over on the strength of a check made before. Nothing is settled
+    // either, so a mention waits for a read that is allowed.
+    const revoked = cursorReadRefusal(db, client.narrativeId, [afterCursors, beforeCursors, tailCursors]);
+    if (revoked) {
+      const posted = narrateWait ? `Posted as ${narrateWait.omit.nid}:${narrateWait.omit.seq}; the wait ended without a read. ` : "";
+      sendToolError(client.ws, callId, posted + revoked);
+      return;
+    }
     const payload = events ?? emptyEvents();
     sendToolResult(client.ws, callId, {
       ...narrateWait?.extra,
@@ -7113,6 +7271,10 @@ function resolveWikiSources(
       wantSource !== "all" &&
       !sources.some((s) => s.source === wantSource));
   if (widen) {
+    // Other folds' shared pages: `wiki.shared`. The caller's own fold and
+    // the install fold, above, have no gate.
+    const closed = gateRefusal(db, callerNid, "wiki.shared");
+    if (closed) throw new GateRefused(closed);
     for (const abs of labels.keys()) push(foldWikiSource(abs, labels, abs === callerAbs));
   }
 
@@ -7262,6 +7424,9 @@ async function startNarrativeSearch(
   callId: string,
   args: Record<string, unknown>,
   braneIds: string[],
+  /** The caller's reach, when it is an agent's: with a foreign gate off the query is
+   *  limited to the narratives it may find before anything is ranked. */
+  reach?: SearchReach,
 ): Promise<void> {
   try {
     const query = args.query as string;
@@ -7270,7 +7435,7 @@ async function startNarrativeSearch(
     initMemorySchema(db);
 
     const queryVector = await embedText(query);
-    const results = searchHybrid(db, queryVector, query, limit, braneIds);
+    const results = searchHybrid(db, queryVector, query, limit, braneIds, reach?.nids);
 
     sendToolResult(ws, callId, {
       query,
@@ -7317,7 +7482,13 @@ function handleNarrativeInfo(
   args: Record<string, unknown>,
   connectedNids: Set<string>,
   braneIds: string[],
+  /** When browsing, the only narratives that may be listed (an agent's
+   *  reach). Applied inside every query, before its limit: a cap taken
+   *  first would fill with narratives the caller is never shown. */
+  withinNids?: ReadonlySet<string>,
 ): unknown {
+  const within = withinNids ? JSON.stringify([...withinNids]) : undefined;
+  const WITHIN = "IN (SELECT value FROM json_each(?))";
   // If nid is provided, return detailed info for specific narratives
   const rawNid = args.nid;
   if (rawNid !== undefined) {
@@ -7390,10 +7561,10 @@ function handleNarrativeInfo(
           `SELECT DISTINCT c.narrative_id
            FROM memory_fts
            JOIN memory_chunks c ON memory_fts.rowid = c.rowid
-           WHERE memory_fts MATCH ?
+           WHERE memory_fts MATCH ?${within === undefined ? "" : ` AND c.narrative_id ${WITHIN}`}
            LIMIT 1000`,
         )
-        .all(search) as Array<{ narrative_id: string }>;
+        .all(...(within === undefined ? [search] : [search, within])) as Array<{ narrative_id: string }>;
       for (const row of ftsRows) {
         searchNids.add(row.narrative_id);
       }
@@ -7407,10 +7578,10 @@ function handleNarrativeInfo(
         .prepare(
           `SELECT DISTINCT narrative_id
            FROM events
-           WHERE content LIKE ?
+           WHERE content LIKE ?${within === undefined ? "" : ` AND narrative_id ${WITHIN}`}
            LIMIT 1000`,
         )
-        .all(`%${search}%`) as Array<{ narrative_id: string }>;
+        .all(...(within === undefined ? [`%${search}%`] : [`%${search}%`, within])) as Array<{ narrative_id: string }>;
       for (const row of likeRows) {
         searchNids.add(row.narrative_id);
       }
@@ -7465,6 +7636,11 @@ function handleNarrativeInfo(
     params.push(portable);
   }
 
+  if (within !== undefined) {
+    sql += ` AND n.id ${WITHIN}`;
+    params.push(within);
+  }
+
   if (searchNids) {
     const placeholders = Array.from(searchNids).map(() => "?").join(", ");
     sql += ` AND n.id IN (${placeholders})`;
@@ -7499,10 +7675,12 @@ function handleNarrativeInfo(
   };
 }
 
-function handleListPeers(
+export function handleListPeers(
   db: Database.Database,
   selfNarrativeId: string,
   args: Record<string, unknown>,
+  /** The caller's reach: listing peers is finding narratives. */
+  reach?: SearchReach,
 ): unknown {
   const includeInactive = args.include_inactive === true;
 
@@ -7539,6 +7717,7 @@ function handleListPeers(
   const other: typeof rows = [];
 
   for (const row of rows) {
+    if (reach && !reach.allows(row.id)) continue;
     if (selfFold && row.fold_path === selfFold) {
       peers.push(row);
     } else {
@@ -7562,9 +7741,11 @@ function handleListPeers(
   };
 }
 
-function handleListBranes(
+export function handleListBranes(
   db: Database.Database,
   selfNarrativeId: string,
+  /** The caller's reach: unless open it is told of its own brane only. */
+  reach?: SearchReach,
 ): unknown {
   const selfRow = db
     .prepare("SELECT brane_id FROM narratives WHERE id = ?")
@@ -7606,6 +7787,7 @@ function handleListBranes(
   }
   for (const r of rows) {
     if (r.brane_id === homeBraneId) continue;
+    if (reach && !reach.open) continue;
     const { brane_id, ...rest } = r;
     result[brane_id] = { ...rest, ...flag(brane_id) };
   }

@@ -10,12 +10,14 @@ import {
 // failure this guards against is not a missing item but a mislabeled one.
 function options(over: Partial<NarrativeMenuOptions> = {}): NarrativeMenuOptions {
   return {
+    onSearch: () => {},
     onMeld: () => {},
     onIsolate: () => {},
     onExport: () => {},
     onRecolor: () => {},
     onTwin: () => {},
     onUtility: () => {},
+    onGates: () => {},
     onRevive: () => {},
     onEnd: () => {},
     onArchiveToggle: () => {},
@@ -84,14 +86,28 @@ describe("narrativeMenuItems", () => {
     // The builder exists so the detail header and the list card can't drift.
     // This is that claim: one input, one menu, no surface-dependent branch.
     assert.deepEqual(labels({ status: "active", mcpConnected: true }), [
+      "Search",
       "Meld",
       "Isolate",
       "Export",
       "Recolor",
       "Twin",
       "Utility",
+      "Gates",
       "End",
     ]);
+  });
+
+  it("offers Search first, on every narrative", () => {
+    let opened = 0;
+    const [first] = narrativeMenuItems(options({ onSearch: () => opened++ }));
+    assert.equal(first.label, "Search");
+    first.onPress();
+    assert.equal(opened, 1);
+    // An ended narrative, an import and an external session all have a record.
+    for (const role of ["worker", "external", "absorbed", "utility"]) {
+      assert.equal(labels({ role, status: "ended" })[0], "Search", role);
+    }
   });
 
   it("offers Utility on every narrative, beside Twin", () => {
@@ -174,12 +190,13 @@ describe("narrativeMenuItems", () => {
         onRecolor: () => fired.push("recolor"),
         onTwin: () => fired.push("twin"),
         onUtility: () => fired.push("utility"),
+        onGates: () => fired.push("gates"),
         onRevive: () => fired.push("revive"),
         onArchiveToggle: () => fired.push("archive"),
       }),
     );
     for (const item of items) item.onPress();
-    assert.deepEqual(fired, ["meld", "isolate", "export", "recolor", "twin", "utility", "revive", "archive"]);
+    assert.deepEqual(fired, ["meld", "isolate", "export", "recolor", "twin", "utility", "gates", "revive", "archive"]);
   });
 
   it("gives every item an icon and a unique label", () => {
@@ -245,12 +262,24 @@ describe("narrativeMenuItems — which items keep the menu open", () => {
     assert.ok(!revive.keepOpen);
   });
 
-  it("closes on every item that opens a dialog or another tab", () => {
+  it("closes on every item that goes somewhere: a dialog, a tab, the search", () => {
     for (const over of [{}, { selectedCount: 2 }, { isIsolated: true }]) {
       const closing = narrativeMenuItems(options(over)).filter((i) => !i.keepOpen).map((i) => i.label);
       for (const label of closing) {
-        assert.match(label, /^(Meld|Isolate|Unisolate|Export.*|Twin|Utility)$/, label);
+        assert.match(label, /^(Search|Meld|Isolate|Unisolate|Export.*|Twin|Utility|Gates)$/, label);
       }
     }
+  });
+});
+
+describe("narrativeMenuItems — Gates", () => {
+  it("is offered wherever there is an agent to limit, external ones included", () => {
+    for (const over of [{}, { role: "worker" }, { role: "external" }, { role: "twin", status: "ended" }]) {
+      assert.ok(labels(over).includes("Gates"), JSON.stringify(over));
+    }
+  });
+
+  it("is left out where no agent runs", () => {
+    for (const role of ["utility", "absorbed"]) assert.ok(!labels({ role }).includes("Gates"), role);
   });
 });

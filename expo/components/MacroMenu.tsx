@@ -11,6 +11,7 @@ const MACROS: Macro[] = [
   { label: "live loop", text: "live loop\n" },
   { label: "live loop (full)", text: "Use your brane MCP server's read_protocol tool to read the 'LIVE_loop' protocol, then commence LIVE looping. All LIVE loop tools (narrate, listen, whoami, etc.) come from the brane MCP server.\n" },
   { label: "narrate more", text: "narrate more per LIVE loop protocol\n" },
+  { label: "use `brane watch` more", text: "use `brane watch` more per LIVE loop protocol, instead of sleeping or polling\n" },
   { label: "continue if unblocked", text: "continue if unblocked\n" },
   { label: "/ramify", text: "/ramify\n" },
 ];

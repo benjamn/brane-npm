@@ -74,6 +74,53 @@ accuracy figure: the same probe read 52%, 50% and 37% across one afternoon
 purely as new events were indexed, so a percentage over the live archive would be
 a flaky test. A percentage says something regressed; these say which thing.
 
+## Searching Within a Few Narratives
+
+`searchHybrid` takes an optional set of narrative ids, `nids`, and limits
+every arm to it before the arm ranks and cuts. It is used for an agent with
+`foreign.search` or `foreign.read` off ([Agent Gates](agent-gates.md));
+filtering after fusion would let foreign matches use up each arm's
+candidates. The keyword arms take the set as a `WHERE`. The vector index
+only answers "k nearest overall", so the limited search computes
+`vec_distance_cosine` over every chunk of the allowed narratives, which is
+exact and cheap while the set is small. `braneIds` is still applied after
+fusion. Tests: `src/test/agent-gates.test.ts`, "searching within a closed
+reach".
+
+## Searching from Inside a Narrative
+
+🔬 Search in a narrative's 🦠 menu sends `POST /api/search` with `focus`, the
+narrative it was opened in, and gets two lists back, `here` and `elsewhere`
+(`searchAround`, `src/memory/search-around.ts`). They are two searches, not
+one result split in half, because each would starve the other:
+
+- **`here`** is a search within the focus narrative alone, as above. One
+  narrative is a sliver of the archive, and few of its hits would survive a
+  cut made across all of it.
+- **`elsewhere`** leaves the focus narrative out (`exclude`) before the cut,
+  since a long narrative about the very thing searched for would otherwise
+  fill every arm. The keyword arms take it as a `WHERE`; the vector index
+  is asked for as many extra neighbours as the narrative has chunks, up to
+  vec0's limit of 4,096. It covers the focus narrative's brane unless
+  `brane_ids` says otherwise.
+
+The background indexer runs every five minutes, so before a focused search
+the daemon indexes what that narrative has pending (`catchUpNarrative`): what
+was just said is what the operator is likely to look for. The search waits on
+it, and all embedding is one queue that the query itself then joins, so it
+works in steps of four events and stops after `CATCH_UP_BUDGET_MS`; each step
+is kept, and the next search or background pass carries on from there. The two
+never overlap (`indexingQueue`, `src/daemon/server.ts`), or both would store
+the same events and count their words twice: a pass that comes due waits for
+the catch-up, and a search that finds a pass running goes ahead without one.
+
+That same queue is why the background pass embeds its batches in slices of
+eight (`embedInSlices`). Sent whole, 64 long messages held up every search,
+the list page's included, for 2.8 s; a query now waits for one slice.
+
+Tests: `src/test/search-around.test.ts`, `src/test/indexing-queue.test.ts`,
+`src/test/search-route.test.ts`.
+
 ## Marking the Hits
 
 A hit is a whole chunk, often a long narration, and a result row in the app

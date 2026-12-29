@@ -88,7 +88,7 @@ the way the agent's own tool calls are, between messages.
 **A watch cannot spew.** Output rewrites one row's bounded tail; the full
 output goes to a file the row and the event cite. However chatty the
 command, the narrative gains exactly one event per watch
-([`--ongoing`](#ongoing-watches) trades that for a cap) and nothing
+([`--ongoing`](#ongoing-watches) trades that for one per batch) and nothing
 needs cleaning up afterwards. This is what makes it safe for a watch to
 live in the agent's own narrative, which the operator had rejected for
 event dumps (claude-qxdxemfz:10).
@@ -179,11 +179,13 @@ exit still end it, with the same end event.
 - **Lines close together are one event:** sent after 2 s of quiet, or 15 s
   after the first if output never pauses, quoting the last 10 and counting
   the rest.
-- **A cap, in place of "one event per watch".** Each wake re-reads the
-  agent's whole context, so more than `watch.max_wakes_per_hour` (20) within
-  an hour mutes the watch: one event says so, the output goes on to the log,
-  and the end still wakes. The count is of the watch's events in the log, so
-  a daemon restart doesn't reset it. A muted watch stays muted.
+- **No limit on wakes.** There was one: 20 within an hour muted the watch
+  for good. It was removed on the operator's word (claude-w2ss2pbm:7), since
+  it went quiet exactly when there was most to hear, an alert storm being
+  the plain case. Batching bounds the rate instead, and events that land
+  while the agent is busy are read together by its next `listen`. Each wake
+  still re-reads the agent's whole context, so a chatty command costs
+  tokens: filter it in the shell, or stop the watch.
 - **A failure quotes errors since the last wake**, not the first one in a
   week of output.
 
@@ -442,10 +444,13 @@ Where the build departs from the design above, and why.
 
 **The credential lives in `watches`, not as a `watch` kind in `tokens`.**
 Arming returns a random secret, stored in the watch's row by hash only,
-which the watch's process presents in `X-Brane-Watch-Secret`. Its three
-routes (`POST /api/watches/:id/output`, `…/finish`, `GET …/hold`) are
+which the watch's process presents in `X-Brane-Watch-Secret`. Its four
+routes (`POST /api/watches/:id/output`, `…/wake`, `…/finish`, `GET …/hold`) are
 answered before the bearer check, as `POST /api/hooks/tool-use` is, and
-loopback only. The token ring never sees the secret, so it opens those
+loopback only. The process sends them over `daemon.sock`, and over
+loopback TCP when the socket cannot be connected to (`selfAuthenticated`
+in `sendToDaemon()`): the secret needs no socket to vouch for it, and an
+agent can arm a watch on a daemon that has none. The token ring never sees the secret, so it opens those
 routes for that one watch and nothing else; presented as a bearer token
 it is simply unknown. The secret dies when the watch ends, and the row
 is never deleted. A `watch` kind in `tokens` would have needed a guard

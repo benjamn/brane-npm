@@ -48,11 +48,12 @@ import { MarkdownLinksProvider } from "@/components/MarkdownLinks";
 import type { DaemonEntry } from "@/lib/registry";
 import { RECYCLE_STEP, RecycleGlyph, useDetentSpin } from "@/components/RecycleSpinner";
 import SpawnDialog from "@/components/SpawnDialog";
+import GatesDialog from "@/components/GatesDialog";
 import MembraneEmpty from "@/components/MembraneEmpty";
 import QrModal from "@/components/QrModal";
 import NowPlayingDial from "@/components/NowPlayingDial";
 import type { JukeboxTrack } from "@shared/now-playing";
-import { trackHref } from "@/lib/routes";
+import { narrativeSearchHref, trackHref } from "@/lib/routes";
 import DevicesLayer from "@/components/DevicesLayer";
 import PinwheelGlow from "@/components/PinwheelGlow";
 import { buildIsolateUrl, isIsolated, terminalOnlyHref } from "@shared/view-url";
@@ -62,7 +63,7 @@ import { FINE_POINTER, CARD_TITLE_LINE, CARD_TITLE_GAP, CARD_SIDE_PAD, CARD_CLOS
 import { sortNarratives } from "@shared/narrative-sort";
 import { isAwaiting, awaitingGlow, multiAwaitingGlow, AWAITING_STATUS, NOT_AWAITING_STATUS } from "@shared/narrative-status";
 import { isListScrollKey, listScrollTarget } from "@shared/list-scroll-keys";
-import { buildHitSnippet, type MatchRange, type SnippetOptions } from "@shared/hit-snippet";
+import { HitSnippet, SectionBar, searchStyles, type SearchOrder } from "@/components/SearchParts";
 import { interruptSession } from "@/lib/terminal";
 import { markSlept, probeAllReach, reachOf, tailnetWord, useReachRecords, wakeDaemon } from "@/lib/reach";
 import { canSleep, daemonDetailText, daemonRegion, reachWords, parseSleepStatus, pathLabel, sleepOffer, sleepPhraseChangesInMs, sleepWakeSlot, withSleepIntent, type Reach } from "@shared/sleep";
@@ -102,9 +103,11 @@ function NarrativeCard({
   conn,
   onPress,
   onArchive,
+  onSearch,
   onMeld,
   onTwin,
   onUtility,
+  onGates,
   onOpenTrack,
   onRevive,
   onEnd,
@@ -119,12 +122,15 @@ function NarrativeCard({
   conn: ConnectionParams | null;
   onPress: () => void;
   onArchive: () => void;
-  /** Meld, Twin, Utility, Revive and End all end somewhere the screen has to
-   *  take you (a modal, or the narrative's terminal), so they live up there;
+  /** Open the narrative with its search open. */
+  onSearch: () => void;
+  /** Meld, Twin, Utility, Gates, Revive and End all end somewhere the screen has to
+   *  take you (a dialog, or the narrative's terminal), so they live up there;
    *  Isolate and Export stay here because they end where they started. */
   onMeld: () => void;
   onTwin: () => void;
   onUtility: () => void;
+  onGates: () => void;
   /** A long-press on the card's dial: the track's file, in its narrative. */
   onOpenTrack: (track: JukeboxTrack) => void;
   onRevive: () => void;
@@ -226,7 +232,7 @@ function NarrativeCard({
                 textTransform: "uppercase",
                 cursor: "pointer",
                 padding: "4px 8px",
-                // Pull the word out to the header 🔬's right edge (~15px in):
+                // Pull the word out to the header 🦠's right edge (~15px in):
                 // the padding stays for the tap target, the margin cancels it.
                 marginRight: -9,
                 borderRadius: 4,
@@ -262,6 +268,7 @@ function NarrativeCard({
                   // (src/shared/narrative-menu.ts) — and End and Revive, which keep
                   // it open in place, take the operator to the terminal, where the
                   // narrative's own 🦠 menu is open on arrival instead.
+                  onSearch,
                   onMeld,
                   onIsolate: () => {
                     if (!conn || typeof window === "undefined") return;
@@ -285,6 +292,7 @@ function NarrativeCard({
                   onRecolor: () => { bumpRecolorSalt(item.id); recolorGlowHue(item.id); setRecolors((n) => n + 1); },
                   onTwin,
                   onUtility,
+                  onGates,
                   onRevive,
                   onEnd,
                   onArchiveToggle: onArchive,
@@ -351,107 +359,9 @@ function NarrativeCard({
   );
 }
 
-/** A search hit's text, windowed onto where the query matched and with the
- *  matches painted (see src/shared/hit-snippet.ts). The daemon says what
- *  matched, from the index's own tokenizer; nothing here re-scans the text. */
-function HitSnippet({
-  content,
-  matches,
-  lines,
-  ...opts
-}: { content: string; matches?: readonly MatchRange[]; lines: number } & SnippetOptions) {
-  const segments = useMemo(
-    () => buildHitSnippet(content, matches, opts),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [content, matches, opts.stripHeading, opts.window, opts.lead],
-  );
-  return (
-    // The box carries the padding, not the clamped Text: a line clamp cuts at
-    // the padding edge, so vertical padding on the Text would leave the top
-    // of the next (hidden) line showing — invisible for plain text, a pink
-    // strip when that line holds a painted match.
-    <View style={styles.hitSnippetBox}>
-      <Text style={styles.hitSnippet} numberOfLines={lines}>
-        {segments.map((s, j) =>
-          s.match ? (
-            <Text key={j} style={styles.hitMatch}>
-              {s.text}
-            </Text>
-          ) : (
-            s.text
-          ),
-        )}
-      </Text>
-    </View>
-  );
-}
-
-/** Result ordering for a search section: by semantic relevance (best match
- *  first) or by recency (newest first). */
-type SearchOrder = "relevance" | "recent";
-
 /** Wiki search results, grouped by article (page), shown as a section above
  *  the narrative list when searching. Each hit opens the wiki reader at its
  *  section. */
-/** A full-width tappable section heading bar with explicit toggle states,
- *  shared by the Wiki and Narratives search sections so they read alike.
- *  When `order`/`onToggleOrder` are supplied, it also renders an emoji order
- *  toggle (🎯 relevance ↔ 🕘 recent) to the right of the leftmost label. */
-function SectionBar({
-  icon,
-  label,
-  count,
-  collapsed,
-  onToggle,
-  order,
-  onToggleOrder,
-}: {
-  icon: string;
-  label: string;
-  count: number;
-  collapsed: boolean;
-  onToggle: () => void;
-  order?: SearchOrder;
-  onToggleOrder?: () => void;
-}) {
-  return (
-    // The bar itself is inert; only the Show/Hide chip (right) toggles collapse,
-    // so barely missing the 🧲/🕰️ order control can't accidentally hide results.
-    <View style={[styles.wikiBar, collapsed && styles.wikiBarCollapsed]}>
-      <Text style={styles.wikiBarIcon}>{icon}</Text>
-      <Text style={styles.wikiBarLabel} numberOfLines={1}>{label}</Text>
-      <Text style={styles.wikiBarCount} numberOfLines={1}>{count}</Text>
-      <View style={{ flex: 1 }} />
-      {order && onToggleOrder && !collapsed && (
-        // Purely textual — the emoji weren't earning their pixels. Sizes to
-        // fit its label (HIDE stays pinned right, so only this pill's left
-        // edge shifts as the word changes).
-        <Pressable
-          onPress={onToggleOrder}
-          role="button"
-          hitSlop={6}
-          style={({ pressed }) => [styles.wikiBarPill, pressed && styles.wikiBarPillPressed]}
-        >
-          <Text style={styles.wikiBarOrderLabel}>
-            {order === "recent" ? "Recency" : "Relevance"}
-          </Text>
-        </Pressable>
-      )}
-      {/* Same pill style as the order toggle. The verb names the action; the
-          chevron was redundant chrome, so it's gone. */}
-      <Pressable
-        onPress={onToggle}
-        role="button"
-        aria-expanded={!collapsed}
-        hitSlop={6}
-        style={({ pressed }) => [styles.wikiBarPill, pressed && styles.wikiBarPillPressed]}
-      >
-        <Text style={styles.wikiBarToggle}>{collapsed ? "Show" : "Hide"}</Text>
-      </Pressable>
-    </View>
-  );
-}
-
 function WikiResultsHeader({
   results,
   collapsed,
@@ -1728,6 +1638,21 @@ export default function NarrativeList() {
   // once here and handed to every card.
   const isolated = typeof window !== "undefined" && !!conn && isIsolated(window.location.host, conn.host);
   const appHost = useAppHost(conn, isolated);
+  // The list itself on the other origin. The brane filter and the search
+  // stay behind: neither is in the list's URL.
+  const isolateList = () => {
+    if (!conn || typeof window === "undefined") return;
+    const url = buildIsolateUrl({
+      host: window.location.host,
+      protocol: window.location.protocol,
+      search: window.location.search,
+      path: "/",
+      conn,
+      appHost,
+      view: {},
+    });
+    if (url) window.open(url, "_blank", "noopener,noreferrer");
+  };
   const [narratives, setNarratives] = useState<NarrativeInfo[]>([]);
   const [branes, setBranes] = useState<BraneInfo[]>([]);
   const braneRefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1740,6 +1665,10 @@ export default function NarrativeList() {
   const [openMenuNid, setOpenMenuNid] = useState<string | null>(null);
   const [meldTarget, setMeldTarget] = useState<NarrativeInfo | null>(null);
   const [twinTarget, setTwinTarget] = useState<NarrativeInfo | null>(null);
+  // Whose gates the dialog shows: a narrative's, the defaults', or nobody's.
+  const [gatesFor, setGatesFor] = useState<NarrativeInfo | "defaults" | null>(null);
+  const [listMenuOpen, setListMenuOpen] = useState(false);
+  const closeListMenu = useCallback(() => setListMenuOpen(false), []);
   const [utilityTarget, setUtilityTarget] = useState<NarrativeInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [endedLimit, setEndedLimit] = useState(ENDED_PAGE_SIZE);
@@ -1992,7 +1921,8 @@ export default function NarrativeList() {
           if (status === "mcp_disconnected") return { ...n, mcp_connected: false, awaiting: false };
           if (status === AWAITING_STATUS) return { ...n, awaiting: true };
           if (status === NOT_AWAITING_STATUS) return { ...n, awaiting: false };
-          return { ...n, status };
+          // A revive takes a narrative out of the archive.
+          return status === "active" ? { ...n, status, archived: false } : { ...n, status };
         })),
       );
     });
@@ -2263,27 +2193,63 @@ export default function NarrativeList() {
                   conn={conn}
                   appHost={appHost}
                 />
-                <Pressable
-                  onPress={() => {
-                    setShowSearch((v) => {
-                      if (!v) setTimeout(() => searchInputRef.current?.focus(), 100);
-                      else setSearchQuery("");
-                      return !v;
-                    });
-                  }}
-                  style={[styles.searchButton, showSearch && styles.searchButtonActive]}
-                  role="button"
-                  aria-label="Search narratives"
-                  aria-expanded={showSearch}
-                >
-                  <Text style={[styles.searchButtonText, showSearch && styles.searchButtonTextActive]}>{"\uD83D\uDD2C"}</Text>
-                </Pressable>
+                {/* The list's own 🦠 menu. While search is open the button is
+                    the lit 🔬 instead, and closes it. */}
+                <div style={{ position: "relative", marginLeft: "auto", flexShrink: 0 }}>
+                  <Pressable
+                    onPress={() => {
+                      if (showSearch) {
+                        setShowSearch(false);
+                        setSearchQuery("");
+                      } else {
+                        setListMenuOpen((v) => !v);
+                      }
+                    }}
+                    style={styles.menuButton}
+                    role="button"
+                    aria-label={showSearch ? "Close search" : "List menu"}
+                    aria-expanded={showSearch ? undefined : listMenuOpen}
+                  >
+                    <Text style={[styles.menuButtonText, showSearch ? searchStyles.lit : listMenuOpen && styles.menuLit]}>
+                      {showSearch ? "🔬" : "🦠"}
+                    </Text>
+                  </Pressable>
+                  {listMenuOpen && (
+                    <ContextMenu
+                      opaque
+                      items={[
+                        {
+                          icon: "🔬",
+                          label: "Search",
+                          // Every item acts on a daemon.
+                          disabled: !conn,
+                          onPress: () => {
+                            setShowSearch(true);
+                            setTimeout(() => searchInputRef.current?.focus(), 100);
+                          },
+                        },
+                        // Where a narrative's own menu has it, and left out
+                        // on the same terms: nowhere to hop out to.
+                        ...(!isolated || appHost
+                          ? [{
+                              icon: isolated ? "🏘️" : "🏠",
+                              label: isolated ? "Unisolate" : "Isolate",
+                              disabled: !conn,
+                              onPress: isolateList,
+                            }]
+                          : []),
+                        { icon: "🔑", label: "Defaults", disabled: !conn, onPress: () => setGatesFor("defaults") },
+                      ]}
+                      onClose={closeListMenu}
+                    />
+                  )}
+                </div>
               </View>
               {showSearch && (
                 <View style={styles.searchBar}>
                   <TextInput
                     ref={searchInputRef}
-                    style={styles.searchInput}
+                    style={searchStyles.input}
                     placeholder="Filter narratives..."
                     placeholderTextColor="#556"
                     value={searchQuery}
@@ -2398,10 +2364,12 @@ export default function NarrativeList() {
                   item={item}
                   conn={conn}
                   onPress={() => router.push(`/${item.id}`)}
+                  onSearch={() => router.push(narrativeSearchHref(item.id))}
                   onArchive={() => handleArchive(item.id, !!item.archived)}
                   onMeld={() => setMeldTarget(item)}
                   onTwin={() => setTwinTarget(item)}
                   onUtility={() => setUtilityTarget(item)}
+                  onGates={() => setGatesFor(item)}
                   onOpenTrack={(t) => router.push(trackHref(t))}
                   onRevive={() => handleRevive(item)}
                   onEnd={() => handleEnd(item.id)}
@@ -2490,6 +2458,14 @@ export default function NarrativeList() {
         onSpawned={handleSpawned}
       />
 
+      <GatesDialog
+        visible={gatesFor !== null}
+        conn={conn}
+        nid={gatesFor === null || gatesFor === "defaults" ? undefined : gatesFor.id}
+        agentType={gatesFor === null || gatesFor === "defaults" ? undefined : gatesFor.agent_type}
+        onClose={() => setGatesFor(null)}
+      />
+
       {wikiReader && conn && (
         <MarkdownLinksProvider
           knownNarrativeIds={knownNarrativeIds}
@@ -2558,6 +2534,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     maxWidth: 180,
+    // A long name gives way on a phone, or it pushes the 🦠 off the edge.
+    flexShrink: 1,
+    minWidth: 0,
   },
   chipDot: {
     width: 8,
@@ -2566,6 +2545,7 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   chipText: {
+    flexShrink: 1,
     color: "#d8d8dd",
     fontSize: 15,
     fontFamily: "monospace",
@@ -2859,102 +2839,11 @@ const styles = StyleSheet.create({
     marginTop: 8,
     gap: 4,
   },
-  hitSnippetBox: {
-    paddingLeft: 10,
-    paddingVertical: 3,
-    borderLeftWidth: 2,
-    borderLeftColor: "rgba(255, 130, 180, 0.5)",
-    backgroundColor: "rgba(255, 130, 180, 0.04)",
-    borderRadius: 2,
-  },
-  // No padding here: see HitSnippet.
-  hitSnippet: {
-    color: "#b0a890",
-    fontSize: 12,
-    lineHeight: 17,
-  },
   // Wiki search results section
   wikiSection: {
     paddingHorizontal: 14,
     paddingTop: 12,
     paddingBottom: 4,
-  },
-  // Full-width tappable Wiki heading bar with explicit toggle states.
-  wikiBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingVertical: 11,
-    paddingHorizontal: 12,
-    marginBottom: 8,
-    borderRadius: 8,
-    backgroundColor: "rgba(143, 212, 180, 0.12)",
-    borderWidth: 1,
-    borderColor: "rgba(143, 212, 180, 0.35)",
-    ...(Platform.OS === "web" ? { userSelect: "none" } : {}),
-  } as any,
-  wikiBarCollapsed: {
-    backgroundColor: "rgba(143, 212, 180, 0.06)",
-    borderColor: "rgba(143, 212, 180, 0.22)",
-  },
-  wikiBarPillPressed: {
-    backgroundColor: "rgba(143, 212, 180, 0.18)",
-  },
-  // Shared pill for the bar's two right-side controls — the 🧲/🕰️ order toggle
-  // and the Show/Hide toggle — so they read identically (radius 9, dark fill,
-  // green border).
-  wikiBarPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingVertical: 3,
-    paddingHorizontal: 8,
-    borderRadius: 9,
-    flexShrink: 0,
-    // Darker than the faint-green header bar so the colored emoji pops; the
-    // green border keeps the pill defined against the darker fill.
-    backgroundColor: "rgba(0, 0, 0, 0.32)",
-    borderWidth: 1,
-    borderColor: "rgba(143, 212, 180, 0.35)",
-    ...(Platform.OS === "web" ? { cursor: "pointer", userSelect: "none" } : {}),
-  } as any,
-  wikiBarOrderLabel: {
-    // Light weight, bright against the dark bar — distinct from the muted
-    // HIDE/SHOW, since this is the live control. Uppercase to match the bar.
-    // No fixed width: the pill sizes to fit its label.
-    color: "#cdeede",
-    fontSize: 13,
-    fontWeight: "400",
-    letterSpacing: 0.5,
-    textTransform: "uppercase",
-  },
-  wikiBarIcon: {
-    fontSize: 15,
-  },
-  wikiBarLabel: {
-    color: "#8fd4b4",
-    fontSize: 13,
-    fontWeight: "700",
-    letterSpacing: 1,
-    textTransform: "uppercase",
-    flexShrink: 1,
-  },
-  // Plain count, no badge — the digits earn their place; the rounded
-  // background was chrome that didn't.
-  wikiBarCount: {
-    color: "#bfe6d3",
-    fontSize: 12,
-    fontWeight: "700",
-    fontFamily: "monospace",
-    flexShrink: 0,
-  },
-  // Matches the order chip's label (wikiBarOrderLabel) so both pills read alike.
-  wikiBarToggle: {
-    color: "#cdeede",
-    fontSize: 13,
-    fontWeight: "400",
-    textTransform: "uppercase",
-    letterSpacing: 0.5,
   },
   wikiCard: {
     backgroundColor: "#1e1e24",
@@ -2993,11 +2882,6 @@ const styles = StyleSheet.create({
     paddingLeft: 10,
     marginTop: 4,
   },
-  hitMatch: {
-    color: "#ffd9ec",
-    fontWeight: "700",
-    backgroundColor: "rgba(255, 130, 180, 0.22)",
-  },
   emptyFill: {
     flexGrow: 1,
   },
@@ -3015,58 +2899,27 @@ const styles = StyleSheet.create({
     fontSize: 14,
     textAlign: "center",
   },
-  searchButton: {
-    paddingLeft: 16,
+  menuButton: {
+    paddingLeft: 8,
     paddingVertical: 8,
-    marginLeft: "auto" as any,
     marginRight: -5,
   },
-  searchButtonActive: {},
-  searchButtonText: {
+  menuButtonText: {
     fontSize: 20,
   },
-  searchButtonTextActive: {
-    ...(Platform.OS === "web"
-      ? {
-          textShadow: [
-            "0 0 10px rgba(255, 130, 180, 0.9)",
-            "0 0 25px rgba(255, 110, 165, 0.7)",
-            "0 0 50px rgba(255, 100, 155, 0.4)",
-            "0 2px 15px rgba(255, 120, 170, 0.6)",
-          ].join(", "),
-        }
-      : {
-          textShadowColor: "rgba(255, 130, 180, 0.8)",
-          textShadowOffset: { width: 0, height: 0 },
-          textShadowRadius: 16,
-        }),
+  // The narrative header's lit 🦠 (`reloadTextActive` in [nid].tsx).
+  menuLit: {
+    textShadow: [
+      "0 0 10px rgba(140, 230, 170, 0.9)",
+      "0 0 25px rgba(120, 215, 155, 0.7)",
+      "0 0 50px rgba(100, 200, 145, 0.4)",
+      "0 2px 15px rgba(130, 220, 165, 0.6)",
+    ].join(", "),
   } as any,
   searchBar: {
     flexDirection: "row",
     alignItems: "center",
     marginTop: 10,
-  },
-  searchInput: {
-    flex: 1,
-    color: "#d8d8dd",
-    fontSize: 16,
-    fontFamily: "monospace",
-    backgroundColor: "#222228",
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: "rgba(255, 130, 180, 0.4)",
-    ...(Platform.OS === "web"
-      ? {
-          outlineStyle: "none",
-          boxShadow: [
-            "0 0 6px rgba(255, 130, 180, 0.5)",
-            "0 0 14px rgba(255, 110, 165, 0.35)",
-            "0 0 28px rgba(255, 100, 155, 0.2)",
-          ].join(", "),
-        }
-      : {}) as any,
   },
   spawnButton: {
     paddingHorizontal: 12,

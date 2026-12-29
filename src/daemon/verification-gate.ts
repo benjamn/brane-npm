@@ -53,6 +53,7 @@ export const ACT_NAMES = [
   "revoke-credential",
   "approve-protocol",
   "revoke-protocol",
+  "set-gate",
   "restart",
   "sleep",
 ] as const;
@@ -79,6 +80,7 @@ export const FREE_ROUTES: readonly string[] = [
   "GET /api/branes",
   "GET /api/protocols",
   "GET /api/protocols/pending",
+  "GET /api/gates",
   "GET /api/folds",
   "GET /api/narratives",
   "GET /api/narratives/recent",
@@ -161,6 +163,8 @@ export const ACT_ROUTES: ReadonlyArray<readonly [route: string, act: ActName]> =
   ["POST /api/credentials/:id/revoke", "revoke-credential"],
   ["POST /api/protocols/approve", "approve-protocol"],
   ["POST /api/protocols/revoke", "revoke-protocol"],
+  // Agent gates (src/daemon/agent-gates.ts): how far an agent reaches.
+  ["POST /api/gates", "set-gate"],
   ["POST /api/daemon/restart", "restart"],
   // The operator's Sleep button (src/daemon/sleep.ts): stops the host and
   // every session on it. Closed to agents, which are bounded by AGENT_ROUTES.

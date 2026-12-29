@@ -161,7 +161,7 @@ until someone lists it. An agent also may not revive or prompt a
 | `POST` | `/api/daemon/restart` | Restart in place (`{ port? }` → 202 `{ pid, port }`, then shutdown): the daemon starts its own successor and hands it the claim — see [Starting and stopping](#starting-and-stopping). Over `daemon.sock` from the shell or an agent (`/rrr`); refused (403) to a device, and a new `port` to anything but the shell |
 | `POST` | `/api/revive/:nid` | Revive a dead agent session (`{ prompt?, no_prompt?, agent? }`) — see [Revive API](#revive-api) |
 | `POST` | `/api/sleep` | The operator's Sleep act (body optional): answers `202 { ok, narratives }`, the agents it will record, then runs the sleep routine and the daemon exits; `409` if a sleep is already under way. An act behind the verification gate (`sleep`), refused (403) to an agent's token — see [Sleep and Wake](sleep.md) |
-| `POST` | `/api/search` | Semantic search over narrative history (`{ query, limit?, brane_ids? }`); each hit carries `matches`, the offsets to mark — see [Marking the Hits](memory-search.md#marking-the-hits) |
+| `POST` | `/api/search` | Semantic search over narrative history (`{ query, limit?, brane_ids?, focus? }`); each hit carries `matches`, the offsets to mark — see [Marking the Hits](memory-search.md#marking-the-hits) — and its event's `time`, `type` and `source`. With `focus`, a narrative id, the answer has `here` and `elsewhere` in place of `results`, each up to `limit` — see [Searching from Inside a Narrative](memory-search.md#searching-from-inside-a-narrative) |
 | `POST` | `/api/cost/backfill` | Sweep the usage ledger over every narrative with a bound session (`{ dry_run? }`) — see [Cost Ledger](cost-ledger.md) |
 | `POST` | `/api/cost/reprice` | Re-price recorded ledger rows under the current price table and move each card total by the correction (`{ dry_run? }`) — see [Re-pricing](cost-ledger.md#re-pricing) |
 | `POST` | `/api/tokens` | Mint a device token (`{ label? }` → `{ token, id, label }`); only its hash is kept, so this response is the one copy. `brane meld` calls it for every QR — see [Token Rotation](token-rotation.md). From the shell it waits for the [presence check](presence.md#the-gate) (403, 409 or 429 when refused); an agent's token gets 403 unasked |
@@ -194,6 +194,8 @@ until someone lists it. An agent also may not revive or prompt a
 | `GET` | `/api/protocols/pending` | Every `home` / `fold` protocol file awaiting approval, with its text (and the approved text when it changed), and every live approval. Closed to agents |
 | `POST` | `/api/protocols/approve` | Approve a protocol file `{ path, sha256 }` (or `?path=&sha256=`), pinned to that text; presence prompt from the shell, verification gate from a device, never an agent — see [Approval](protocols.md#approval) |
 | `POST` | `/api/protocols/revoke` | Withdraw an approval `{ path }`. Closed to agents |
+| `GET` | `/api/gates` | Agent gates: the vocabulary and every live row; with `?subject=` one subject's, and what each gate resolves to for it. Closed to agents — see [Agent Gates](agent-gates.md) |
+| `POST` | `/api/gates` | Set one: `{ subject, gate, value }` (or `?subject=&gate=&value=`). A default applies to sessions started or revived after it; `?subject=&apply=running` applies the defaults to running ones. A device only: an agent's token and this machine's shell are refused |
 | `GET` | `/api/wiki/asset?source=&path=` | Serve a binary asset from a wiki source dir (traversal-confined) |
 
 ## WebSocket Endpoints
@@ -235,6 +237,10 @@ This is the **only** spawn path. The web UI calls it, and so does `brane spawn` 
 | `revived` | The session was dead and has been restarted in place, resuming its agent session (Claude forks with `--fork-session` when the original is still live). |
 | `already_running` | tmux still had the session. A `prompt` is delivered if given; a stale `ended` row is self-healed to `active` and broadcast. |
 | `continued` | The narrative can't be resumed in place — it was absorbed, or `agent` names a different agent — so a **twin** was spawned that reads its history. `nid` is the twin's, not the requested one. |
+
+`revived` and `already_running` take an archived narrative out of the
+archive, so a revived session is always in the list. An agent is refused
+both for an archived narrative (403).
 
 On `revived`, the prompt is typed once the agent can take it
 (`src/daemon/revive-prompt.ts`): when its MCP bridge dials the daemon,
@@ -279,7 +285,9 @@ they fall back to TCP at `buildDaemonBaseUrl()` when the socket
 cannot be connected to — any failure before it connects, so nothing was
 sent; a failure after that is reported, never retried, so a POST cannot run
 twice. Outside one there is nothing to present over TCP, so there is no
-fallback: the socket is the only way in, and the error says so. `brane mcp` dials `ws://localhost/ws/mcp` with `createConnection` to
+fallback: the socket is the only way in, and the error says so. The exception is a
+running `brane watch`, whose reports carry the watch's own secret instead of a
+token and may fall back to loopback TCP; see [Watch](watch.md#as-built). `brane mcp` dials `ws://localhost/ws/mcp` with `createConnection` to
 the socket (`mcpDialTarget()`), keeping the path out of the URL, and uses
 TCP whenever the socket does not answer a probe at (re)connect. Reaching the socket takes search permission on the
 0700 `~/.brane`, so the kernel admits only this Unix account (and root),

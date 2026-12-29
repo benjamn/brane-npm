@@ -11,7 +11,9 @@
  *     the page, and any drag the app doesn't scroll — on the header, on a bar,
  *     or past the end of a list — pans the page within it. Refused by allowing
  *     a vertical drag only where something under the finger can itself scroll
- *     that way.
+ *     that way, or, with the keyboard down, is a scroller that keeps its
+ *     overscroll to itself (`overscroll-behavior-y: contain`) and so can
+ *     stretch past its end without handing the drag to the page.
  *
  *  The layout, meanwhile, is sized to the visible area (`--brane-vvh`), so a
  *  bottom bar sits on the keyboard without anything having to move. */
@@ -43,9 +45,11 @@ export function isTextEntry(el: {
  *  move each way. Room, not `scrollTop`: a `column-reverse` scroller (the
  *  chat) runs from minus its range at the top to 0 at the bottom, so reading
  *  `scrollTop > 0` as "room above" would call a chat at its bottom stuck
- *  (claude-9cg5592w:8). */
+ *  (claude-9cg5592w:8). `contained` is a scroller whose overscroll stays its
+ *  own, so a drag past its end is iOS's elastic pull, not a page pan. */
 export interface ScrollBox {
   scrolls: boolean;
+  contained: boolean;
   roomAbove: number;
   roomBelow: number;
 }
@@ -54,6 +58,7 @@ export interface ScrollBox {
  *  `column-reverse` flex container, whose scroll origin is its bottom. */
 export function scrollBoxOf(el: {
   overflowY: string;
+  overscrollBehaviorY: string;
   reversed: boolean;
   scrollTop: number;
   clientHeight: number;
@@ -61,21 +66,32 @@ export function scrollBoxOf(el: {
 }): ScrollBox {
   const range = el.scrollHeight - el.clientHeight;
   const scrolls = (el.overflowY === "auto" || el.overflowY === "scroll") && range > 1;
-  if (!scrolls) return { scrolls: false, roomAbove: 0, roomBelow: 0 };
+  if (!scrolls) return { scrolls: false, contained: false, roomAbove: 0, roomBelow: 0 };
   const [min, max] = el.reversed ? [-range, 0] : [0, range];
-  return { scrolls: true, roomAbove: el.scrollTop - min, roomBelow: max - el.scrollTop };
+  return {
+    scrolls: true,
+    contained: el.overscrollBehaviorY === "contain",
+    roomAbove: el.scrollTop - min,
+    roomBelow: max - el.scrollTop,
+  };
 }
 
 /** Whether a drag may proceed. Horizontal drags always may — tab swipes and
  *  wide code blocks are the app's, and the page never pans sideways. A
  *  vertical one may only if some element under the finger (innermost first)
- *  can scroll in its direction; otherwise it would move the page. `dy > 0`
- *  is a finger moving down, which reveals what is above. */
-export function dragAllowed(dx: number, dy: number, chain: readonly ScrollBox[]): boolean {
+ *  can scroll in its direction; otherwise it would move the page. The
+ *  exception is a contained scroller at its end, which may be pulled past it
+ *  while the keyboard is down: refusing that made the chat bounce when a
+ *  scroll ran into its bottom but sit dead when pulled from there
+ *  (claude-7fjo59av:3). With the keyboard up the page has somewhere to go,
+ *  so the strict rule holds. `dy > 0` is a finger moving down, which reveals
+ *  what is above. */
+export function dragAllowed(dx: number, dy: number, chain: readonly ScrollBox[], keyboardUp: boolean): boolean {
   if (Math.abs(dx) > Math.abs(dy)) return true;
   if (dy === 0) return true;
   for (const b of chain) {
     if (!b.scrolls) continue;
+    if (b.contained && !keyboardUp) return true;
     if (dy > 0 && b.roomAbove > 1) return true;
     if (dy < 0 && b.roomBelow > 1) return true;
   }

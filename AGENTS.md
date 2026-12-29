@@ -168,6 +168,7 @@ Single SQLite database at `~/.brane/brane.db` (WAL mode). Key tables:
 | `absorb_messages` | (brane, provider, message id) → (narrative, seq): the per-message dedup that makes re-absorbing a session store idempotent — see [Absorb](docs/absorb.md) |
 | `absorb_files` | (brane, provider, session) → (size, mtime) at its last absorb, so an unchanged file is skipped on a stat |
 | `protocol_approvals` | The operator's approvals of `home` / `fold` protocol files, pinned to content (path, sha256, approved text), revoked never deleted — see [Protocols](docs/protocols.md#approval) |
+| `agent_gates` | Agent gates per narrative, agent type or everything (subject, gate, value), revoked never deleted — see [Agent Gates](docs/agent-gates.md) |
 | `credentials` | The operator's enrolled passkeys and security keys, public keys only, revoked never deleted: any live one satisfies the verification gate — see [Operator Verification](docs/passkeys.md) |
 | `watches` | One row per `brane watch`: where its end lands, who armed it, its deadline, how it ended, and its per-watch secret by hash only, ended never deleted — see [Watch](docs/watch.md) |
 
@@ -220,6 +221,10 @@ bite outside their own subsystem.
   `AGENT_ROUTES` (`src/daemon/agent-scope.ts`). If agents' CLI or bridge
   needs it, add it there; operator acts stay off the list. See [Agent
   tokens](docs/token-rotation.md#agent-tokens).
+- **A tool or route that reaches another narrative checks an agent gate**:
+  `gateRefusal` or `searchReach` (`src/daemon/agent-gates.ts`), in the
+  MCP handler and for an agent's token over HTTP. See [Agent
+  Gates](docs/agent-gates.md).
 - **A new daemon route is an act for the verification gate** until it is
   named in `FREE_ROUTES` (`src/daemon/verification-gate.ts`), and
   `src/test/verification-gate.test.ts` fails until it is on that list or
@@ -290,6 +295,11 @@ change one of those, read its doc first.
   and per-device revoke, `brane token rotate`, why the swap happens on first
   use of the new token, and why this machine holds no token (`.daemon_token`
   is retired).
+- [Agent Gates](docs/agent-gates.md) (`src/daemon/agent-gates.ts`,
+  `src/db/gates.ts`): per-narrative switches for what an agent may reach
+  of other narratives (`foreign.read`, `.search`, `.narrate`, `.revive`,
+  `narrative.create`, `agent.spawn`, `wiki.shared`), defaults per agent
+  type, kin, inheritance, and where each is checked.
 - [Operator Verification](docs/passkeys.md) (phases 2 to 4 of 6 built:
   `src/daemon/verification-gate.ts`, `src/daemon/verification-ceremony.ts`,
   `src/daemon/verify-page.ts`, `src/daemon/verification-rename.ts`,

@@ -136,7 +136,7 @@ Core tools available via MCP:
 |------|---------|
 | **narrate** | Vocalize status + receive pending signals (non-blocking) |
 | **listen** | Block until signals arrive (long-poll with timeout) |
-| **whoami** | Get narrative ID and brane ID |
+| **whoami** | Get narrative ID and brane ID, and the caller's `gates` ([Agent Gates](agent-gates.md)) |
 | **revive** | Restart a dead agent session |
 | **narrative_search** | Semantic search across narrative history |
 | **narrative_info** | Get narrative info: browse recent narratives or get details on specific ones |
@@ -148,4 +148,4 @@ Core tools available via MCP:
 
 Narratives have persistent `summary` and `title` columns. Agents set them via the `meta` parameter on `narrate`. The daemon broadcasts metadata changes over the control WebSocket as `type: "meta"` messages. The Expo app renders the summary as a subtitle below the narrative ID.
 
-Narratives can be **archived** via `PATCH /api/narratives/:id/archive`. Archived narratives are hidden from the default list but preserved in the database. Only a narrative whose session is over can be archived: the daemon answers 409 while its status isn't `ended`, an agent is on its bridge, or its tmux session is up (`src/daemon/archive-gate.ts`), so archiving can't hide a running agent. Unarchiving is never refused.
+Narratives can be **archived** via `PATCH /api/narratives/:id/archive`. Archived narratives are hidden from the default list but preserved in the database. Only a narrative whose session is over can be archived: the daemon answers 409 while its status isn't `ended`, an agent is on its bridge, or its tmux session is up (`src/daemon/archive-gate.ts`), so archiving can't hide a running agent. Unarchiving is never refused. A revive in place unarchives (`markRunning`), and an agent can't revive an archived narrative in place at all, only continue it as a new one, so a revived session is always in the list.

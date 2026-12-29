@@ -59,6 +59,7 @@ import { narrativeHref, fileHref, inAppLinkProps, trackHref } from "@/lib/routes
 import { downloadUrl, downloadNameFor } from "@/lib/download";
 import FilesView, { parseRelLink, type FilesViewHandle } from "@/components/FilesView";
 import SpawnDialog from "@/components/SpawnDialog";
+import GatesDialog from "@/components/GatesDialog";
 import { touchPoint } from "@shared/touch-point";
 import Lightbox from "@/components/Lightbox";
 import VideoPlayer, { type VideoStart } from "@/components/VideoPlayer";
@@ -89,6 +90,9 @@ import {
 import { useAppHost } from "@/lib/appHost";
 import { FINE_POINTER, CARD_TITLE_LINE, CARD_TITLE_GAP, CARD_SIDE_PAD } from "@/lib/pointer";
 import { visiblePanes, selectPane } from "@shared/pane-layout";
+import { layoutForMessage } from "@shared/search-sections";
+import NarrativeSearch from "@/components/NarrativeSearch";
+import { searchStyles } from "@/components/SearchParts";
 import { applySuggestion, mergeProtocolRecency, slashTokenAt, suggestProtocols, type CatalogEntry, type SlashToken } from "@shared/protocol-suggest";
 import { ProtocolStrip } from "@/components/ProtocolStrip";
 import { readProtocolRecency, recordProtocolUse } from "@/lib/protocolRecency";
@@ -946,11 +950,16 @@ type NarrativeHeaderProps = {
   onOpenTrack: (track: JukeboxTrack) => void;
   /** Swiping the card down puts the narrative away: the list, as a jump. */
   onDismiss: () => void;
+  /** Search is open: the 🦠 is the lit 🔬, and a tap closes it. */
+  searchOpen: boolean;
+  onSearch: () => void;
+  onCloseSearch: () => void;
   onDownload: (scope: ExportScope) => void;
   onTerminate: () => void;
   onRevive: () => void;
   onTwin: () => void;
   onUtility: () => void;
+  onGates: () => void;
   onArchiveToggle: () => void;
   onRecolor: () => void;
   onShowQr: () => void;
@@ -979,11 +988,15 @@ const NarrativeHeader = memo(function NarrativeHeader({
   openSwitcher,
   onOpenTrack,
   onDismiss,
+  searchOpen,
+  onSearch,
+  onCloseSearch,
   onDownload,
   onTerminate,
   onRevive,
   onTwin,
   onUtility,
+  onGates,
   onArchiveToggle,
   onRecolor,
   onShowQr,
@@ -1094,14 +1107,16 @@ const NarrativeHeader = memo(function NarrativeHeader({
       <NowPlayingDial nid={nid} size={22} style={{ marginRight: 10 }} onOpen={onOpenTrack} />
       <div style={{ position: "relative" }}>
         <Pressable
-          onPress={() => setMenuVisible((v) => !v)}
+          onPress={() => (searchOpen ? onCloseSearch() : setMenuVisible((v) => !v))}
           role="button"
-          aria-label="Narrative menu"
-          aria-expanded={menuVisible}
+          aria-label={searchOpen ? "Close search" : "Narrative menu"}
+          aria-expanded={searchOpen ? undefined : menuVisible}
           style={styles.reloadButton}
           hitSlop={8}
         >
-          <Text style={[styles.reloadText, menuVisible && styles.reloadTextActive]}>🦠</Text>
+          <Text style={[styles.reloadText, searchOpen ? searchStyles.lit : menuVisible && styles.reloadTextActive]}>
+            {searchOpen ? "🔬" : "🦠"}
+          </Text>
         </Pressable>
         {menuVisible && (
           <ContextMenu
@@ -1113,6 +1128,7 @@ const NarrativeHeader = memo(function NarrativeHeader({
               isIsolated,
               canIsolate,
               selectedCount,
+              onSearch,
               // The menu closes itself after an item unless the item keeps it
               // open (src/shared/narrative-menu.ts): End, Revive, Archive and
               // Recolor do, so End then Archive is two taps, not three.
@@ -1122,6 +1138,7 @@ const NarrativeHeader = memo(function NarrativeHeader({
               onRecolor,
               onTwin,
               onUtility,
+              onGates,
               onRevive,
               onEnd: onTerminate,
               onArchiveToggle,
@@ -1172,6 +1189,8 @@ const CHAT_SETTLE_GRACE_MS = 300;
 // It is a raw DOM <div> on purpose: brane is web-only, and no RN list can
 // express `column-reverse` scrolling. Putting a FlatList back brings back
 // the estimated-height spacers and the scroll writes this exists to avoid.
+// `overscrollBehaviorY: contain` keeps a pull past either end in the chat,
+// which is what lets the page-pan guard (`@shared/no-pan`) allow one.
 const CHAT_SCROLLER_STYLE = {
   flex: 1,
   minHeight: 0,
@@ -1179,6 +1198,7 @@ const CHAT_SCROLLER_STYLE = {
   flexDirection: "column-reverse",
   overflowY: "auto",
   overflowX: "hidden",
+  overscrollBehaviorY: "contain",
 } as const;
 const CHAT_CONTENT_STYLE = { marginBottom: "auto" } as const;
 
@@ -1221,7 +1241,7 @@ export default function ChatView() {
   // Whether this screen is the foreground route — the Stack keeps the ones
   // behind it mounted, and their document-level listeners must stand down.
   const screenFocused = useIsFocused();
-  const { nid, scrollTo, scrollToSeq, tab: tabParam, pinned: pinnedParam, path: pathParam, line: lineParam } = useLocalSearchParams<{
+  const { nid, scrollTo, scrollToSeq, tab: tabParam, pinned: pinnedParam, path: pathParam, line: lineParam, q: queryParam } = useLocalSearchParams<{
     nid: string;
     scrollTo?: string;
     scrollToSeq?: string;
@@ -1229,6 +1249,7 @@ export default function ChatView() {
     pinned?: string;
     path?: string;
     line?: string;
+    q?: string;
   }>();
   const router = useRouter();
   const { conn, subscribe, unsubscribe, onHint, onMeta, onStatus, onToolUses, narrativeIds, protocolLayers: braneProtocolLayers, protocolCatalog: braneProtocolCatalog } = useBrane();
@@ -1278,6 +1299,16 @@ export default function ChatView() {
   // src/shared/phone-landscape.ts.
   const phoneLandscape = usePhoneLandscape();
   const [pinnedTabs, setPinnedTabs] = useState<Set<Tab>>(() => parsePinnedTabs(pinnedParam));
+  // 🔬 Search, from the 🦠 menu. The query itself lives in NarrativeSearch;
+  // `?q=` carries it across a reload, Isolate and Meld. An empty one is an
+  // open search too: the list card's 🔬 arrives with it (narrativeSearchHref).
+  const [searchOpen, setSearchOpen] = useState(() => queryParam !== undefined);
+  const openSearch = useCallback(() => setSearchOpen(true), []);
+  const writeQuery = useCallback((q: string) => router.setParams({ q: q || undefined }), [router]);
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    router.setParams({ q: undefined });
+  }, [router]);
 
   // When navigating to a different narrative, sync file state from the URL.
   // Within the same narrative, state-driven updates own the URL.
@@ -1441,6 +1472,7 @@ export default function ChatView() {
   const [showTwin, setShowTwin] = useState(false);
   // 🐚 Utility: the same dialog on its Utility side, in this narrative's fold.
   const [showUtility, setShowUtility] = useState(false);
+  const [showGates, setShowGates] = useState(false);
   // Lazy init reads the cached value for the current nid on mount. The effect
   // below re-syncs on nid change in case expo-router reuses the ChatView
   // instance across routes instead of remounting (e.g. when the nid param
@@ -1927,6 +1959,11 @@ export default function ChatView() {
       } else if (status === "active" || status === "ended") {
         setNarrativeStatus(status);
         writeHeaderMeta(nid, { status });
+        // A revive takes a narrative out of the archive.
+        if (status === "active") {
+          setNarrativeArchived(false);
+          writeHeaderMeta(nid, { archived: false });
+        }
       }
     });
   }, [nid, onStatus]);
@@ -2242,8 +2279,11 @@ export default function ChatView() {
     let parsed: { tab?: string; pinned?: string } | null = null;
     try { parsed = JSON.parse(raw); } catch {}
     if (!parsed) return;
-    setActiveTab(parseActiveTab(parsed.tab));
-    setPinnedTabs(parsePinnedTabs(parsed.pinned));
+    const tab = parseActiveTab(parsed.tab);
+    const pins = parsePinnedTabs(parsed.pinned);
+    // A link to a message has to show the message.
+    setActiveTab(scrollToSeq || scrollTo ? layoutForMessage(tab, pins) : tab);
+    setPinnedTabs(pins);
     // One-shot on entry; intentionally react only to nid changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nid]);
@@ -2431,6 +2471,9 @@ export default function ChatView() {
         openSwitcher={openSwitcher}
         onOpenTrack={(t) => (isPayloadTrack(t) ? router.push(trackHref(t)) : updateFilesParams(t.path))}
         onDismiss={dismissToList}
+        searchOpen={searchOpen}
+        onSearch={openSearch}
+        onCloseSearch={closeSearch}
         onDownload={downloadConversation}
         onTerminate={() => { revealTerminal(); terminalPaneRef.current?.terminate(); }}
         onRevive={() => {
@@ -2441,6 +2484,7 @@ export default function ChatView() {
         }}
         onTwin={() => setShowTwin(true)}
         onUtility={() => setShowUtility(true)}
+        onGates={() => setShowGates(true)}
         onArchiveToggle={handleArchiveToggle}
         onRecolor={handleRecolor}
         onShowQr={() => setQrVisible(true)}
@@ -2474,6 +2518,18 @@ export default function ChatView() {
           </Text>
         </Pressable>
       )}
+      <NarrativeSearch
+        conn={conn}
+        nid={nid!}
+        open={searchOpen}
+        initialQuery={queryParam ?? ""}
+        focused={screenFocused}
+        showClose={phoneLandscape}
+        onQuery={writeQuery}
+        onOpenHit={handleNarrativePress}
+        onOpenNarrative={handleNarrativePress}
+        onClose={closeSearch}
+      >
       {/* Not a tablist: the pins and scroll arrows sit between the tabs, and a
           tablist may own only tabs (axe aria-required-children). The labels
           are toggle buttons that say which pane is showing. */}
@@ -2628,7 +2684,9 @@ export default function ChatView() {
           conn={conn}
           nid={nid!}
           loadEvents={loadEvents}
-          chatActive={activeTab === "chat"}
+          // An open search has the keys: a stray one belongs in its input, not
+          // in the composer behind the results.
+          chatActive={activeTab === "chat" && !searchOpen}
           selection={selection}
           onDeselect={handleDeselect}
           protocols={protocolView.loaded ? protocolView.catalog : braneProtocolCatalog}
@@ -2642,7 +2700,7 @@ export default function ChatView() {
             conn={conn}
             nid={nid}
             active={visibleTabs.includes("terminal")}
-            keyboardActive={activeTab === "terminal" && !showSwitcher && !showTwin && !showUtility && lightboxUrl === null && !filesLightboxOpen}
+            keyboardActive={activeTab === "terminal" && !searchOpen && !showSwitcher && !showTwin && !showUtility && !showGates && lightboxUrl === null && !filesLightboxOpen}
             agentType={narrativeAgentType}
             role={narrativeRole}
             onAtBottomChange={setTermAtBottom}
@@ -2674,6 +2732,7 @@ export default function ChatView() {
         </View>
       )}
       </View>
+      </NarrativeSearch>
       <Modal
         visible={showSwitcher}
         transparent
@@ -2823,6 +2882,13 @@ export default function ChatView() {
         onClose={() => setShowUtility(false)}
         // A utility session has no chat to read — its whole life is the terminal.
         onSpawned={(narrative) => { setShowUtility(false); router.push(`/${narrative.id}?tab=terminal`); }}
+      />
+      <GatesDialog
+        visible={showGates}
+        conn={conn}
+        nid={nid}
+        agentType={narrativeAgentType}
+        onClose={() => setShowGates(false)}
       />
       <Lightbox
         uri={lightboxUrl}

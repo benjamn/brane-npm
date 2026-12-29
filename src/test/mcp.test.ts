@@ -205,6 +205,16 @@ describe("MCP whoami logic", () => {
       role: "worker",
       // Resolved, so an agent can join paths onto it as written.
       install_dir: "/opt/brane/brane",
+      // A spawned agent's built-in reach (docs/agent-gates.md).
+      gates: {
+        "foreign.read": "on",
+        "foreign.search": "on",
+        "foreign.narrate": "on",
+        "foreign.revive": "on",
+        "narrative.create": "on",
+        "wiki.shared": "on",
+        "agent.spawn": "on",
+      },
     });
   });
 

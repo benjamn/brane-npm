@@ -106,6 +106,19 @@ writes itself back to the URL (`router.setParams` there can run before the root
 layout mounts and blank the screen). A copy of `window.location.search` alone
 would miss exactly that case.
 
+**`?q=` is an open search.** 🔬 Search inside a narrative writes its query
+there once typing pauses, so a reload, Isolate and Meld arrive with the same
+results up. An empty one (`/<nid>?q=`) is a search open and ready to type in,
+which is where 🔬 Search in a list card's menu goes. It is seeded from the URL like `scrollToSeq`, not one of
+`viewParams`. A jump to a hit doesn't carry it: the search belongs to the
+screen you left, and Back returns to it.
+
+**A link to a message shows the chat.** A narrative reopens in the tab layout
+it was last left in, and one left on Terminal would open there with the
+message out of sight. So when the URL names a message and no tab, a restored
+layout without the chat gets it (`layoutForMessage`,
+`src/shared/search-sections.ts`).
+
 **Connection params are never carried, only re-set.** They describe the origin
 building the link. And the receiving side cleans them: `clearMeldUrl` in
 `app/_layout.tsx` strips `host`/`token` from the address bar once the meld has

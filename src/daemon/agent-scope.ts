@@ -24,6 +24,11 @@
  *   (src/daemon/presence-gate.ts), which refuse agents with their own
  *   messages; they are closed here too, so the list stays the whole story.
  *
+ * This list is the same for every agent. How far one agent reaches
+ * through an open route (which narratives it may read, find or write into)
+ * is its gates, src/daemon/agent-gates.ts; `/api/gates` is not here,
+ * since only the operator's device sets one.
+ *
  * Hygiene, not containment: an agent runs as the operator's Unix account
  * and can drop its token and use `daemon.sock` (SECURITY.md, "What an agent
  * token does not do"). What this stops is an agent that follows the rules

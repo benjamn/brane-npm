@@ -17,7 +17,7 @@ const SINK = /dangerouslySetInnerHTML=|\.(?:inner|outer)HTML\s*=(?!=)|insertAdja
 
 const KNOWN: Record<string, [count: number, why: string]> = {
   "expo/app/[nid].tsx": [1, "buildIsolateUrl, always http(s)"],
-  "expo/app/index.tsx": [2, "buildIsolateUrl, always http(s)"],
+  "expo/app/index.tsx": [3, "buildIsolateUrl, always http(s)"],
   "expo/app/+html.tsx": [1, "a constant stylesheet"],
   "expo/components/CredentialsSection.tsx": [2, "ceremonyPageUrl, in beginCeremony"],
   "expo/components/DiagramView.tsx": [1, "safeDiagramSvg"],

@@ -135,13 +135,22 @@ interface DaemonResponse {
   body: AsyncIterable<Uint8Array> | null;
 }
 
+/** Whether `baseUrl` dials this machine over loopback, which
+ *  `buildDaemonBaseUrl` spells one way. */
+function isLoopbackUrl(baseUrl: string): boolean {
+  return new URL(baseUrl).hostname === "127.0.0.1";
+}
+
 /** Send one request to the daemon: over its Unix socket when it has one,
  *  else (or when the socket cannot be connected to, so nothing was sent)
- *  over TCP to `baseUrl`. */
+ *  over TCP to `baseUrl`. A request with no token goes no further than the
+ *  socket, unless it is `selfAuthenticated`: it carries a credential of its
+ *  own, for a route that asks for no token (a watch's secret). That one may
+ *  fall back to TCP too, but only over loopback, where such routes answer. */
 export async function sendToDaemon(
   endpoint: DaemonEndpoint,
   path: string,
-  init: { method: string; headers: Record<string, string>; body?: string },
+  init: { method: string; headers: Record<string, string>; body?: string; selfAuthenticated?: boolean },
 ): Promise<DaemonResponse> {
   if (endpoint.socketPath) {
     const viaSocket = await new Promise<DaemonResponse | null>((resolve, reject) => {
@@ -183,7 +192,7 @@ export async function sendToDaemon(
     if (viaSocket) return viaSocket;
   }
   // Without a token, TCP would only answer 401: say what actually failed.
-  if (endpoint.token === null) {
+  if (endpoint.token === null && !(init.selfAuthenticated && isLoopbackUrl(endpoint.baseUrl))) {
     throw new Error(
       endpoint.socketPath
         ? `could not connect to the daemon's socket (${endpoint.socketPath}); \`brane daemon restart\` puts it back`
@@ -191,7 +200,11 @@ export async function sendToDaemon(
           "`brane daemon logs` says why it could not listen there, and `brane doctor` checks it",
     );
   }
-  const res = await fetch(`${endpoint.baseUrl}${path}`, init);
+  const res = await fetch(`${endpoint.baseUrl}${path}`, {
+    method: init.method,
+    headers: init.headers,
+    ...(init.body !== undefined ? { body: init.body } : {}),
+  });
   return {
     ok: res.ok,
     status: res.status,

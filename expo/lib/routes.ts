@@ -58,6 +58,11 @@ export function narrativeHref(nid: string, seq?: number): string {
   return seq ? `/${nid}?scrollToSeq=${seq}` : `/${nid}`;
 }
 
+/** A narrative with its 🔬 Search open and nothing typed yet: `?q=`, empty. */
+export function narrativeSearchHref(nid: string): string {
+  return `/${nid}?q=`;
+}
+
 /** Where a jukebox track came from: the message for a payload, the Files
  *  tab for a fold file. A long-press on any dial holding it goes here. */
 export function trackHref(track: JukeboxTrack): string {

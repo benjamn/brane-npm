@@ -501,6 +501,13 @@ export function applyMigrations(db: Database.Database): void {
   if (!launchCols.has("tmux_server_pid")) {
     db.exec("ALTER TABLE narratives ADD COLUMN tmux_server_pid INTEGER");
   }
+  // When this session's gate defaults were taken (src/db/gates.ts); null is
+  // since it was created. Narratives older than the column followed the
+  // defaults live, so they keep the ones in force as it is added.
+  if (!launchCols.has("gates_from")) {
+    db.exec("ALTER TABLE narratives ADD COLUMN gates_from INTEGER");
+    db.prepare("UPDATE narratives SET gates_from = ?").run(Date.now());
+  }
   // Which branes the operator has hidden (src/db/branes.ts). A brane has no
   // row of its own anywhere else — it is the brane_id its narratives share —
   // so a row here is written lazily by the first archive and never deleted;
@@ -556,6 +563,23 @@ export function applyMigrations(db: Database.Database): void {
     )
   `);
   db.exec("CREATE INDEX IF NOT EXISTS protocol_approvals_path ON protocol_approvals (path)");
+  // Agent gates (src/db/gates.ts, docs/agent-gates.md): how far the
+  // operator lets a narrative, an agent type (`type:<name>`) or every
+  // narrative (`*`) reach into the rest of brane. `value` is `on` or `off`.
+  // One live row per subject and gate; setting one revokes the row before it. Revoked,
+  // never deleted.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_gates (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      subject     TEXT NOT NULL,
+      gate        TEXT NOT NULL,
+      value       TEXT NOT NULL,
+      set_at      INTEGER NOT NULL,
+      set_by      TEXT NOT NULL,
+      revoked_at  INTEGER
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS agent_gates_subject ON agent_gates (subject, gate)");
   // Watches (src/db/watches.ts, docs/watch.md): a command `brane watch` runs
   // for an agent, whose end lands as one event in `narrative_id`. The row in
   // `tool_uses` is what the app shows; this is the watch's own state and its
@@ -587,7 +611,6 @@ export function applyMigrations(db: Database.Database): void {
       cwd          TEXT,
       wakes        INTEGER NOT NULL DEFAULT 0,
       last_woke    TEXT,
-      muted_at     INTEGER,
       resumed_from INTEGER
     )
   `);
@@ -602,15 +625,14 @@ export function applyMigrations(db: Database.Database): void {
     db.exec("ALTER TABLE watches ADD COLUMN fail_re TEXT");
   }
   // `--ongoing` and `brane watch resume`: whether the watch wakes mid-run,
-  // where its command ran, how many times it has woken and on what line, when
-  // it was muted, and the ended watch it carries on from. Added after the
-  // table first shipped.
+  // where its command ran, how many times it has woken and on what line, and
+  // the ended watch it carries on from. Added after the table first shipped.
+  // A database from before 0.3.27 also has `muted_at`, which nothing reads.
   for (const [name, type] of [
     ["ongoing", "INTEGER NOT NULL DEFAULT 0"],
     ["cwd", "TEXT"],
     ["wakes", "INTEGER NOT NULL DEFAULT 0"],
     ["last_woke", "TEXT"],
-    ["muted_at", "INTEGER"],
     ["resumed_from", "INTEGER"],
   ]) {
     if (!(db.pragma("table_info(watches)") as Array<{ name: string }>).some((c) => c.name === name)) {

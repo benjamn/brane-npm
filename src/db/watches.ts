@@ -65,8 +65,6 @@ export interface WatchRow {
   /** The last line it woke on, so a resumed watch stays quiet until its
    *  output says something else. */
   last_woke: string | null;
-  /** When it passed its cap on wakes; only its end wakes after that. */
-  muted_at: number | null;
   /** The ended watch this one carries on from (`brane watch resume`). */
   resumed_from: number | null;
 }
@@ -164,12 +162,8 @@ export const WATCH_END_KINDS: readonly WatchEndKind[] = ["exit", "until", "fail"
 export const DEFAULT_WATCH_TIMEOUT_MS = 60 * 60 * 1000;
 /** A week. Past that a watch is a service, not a wait. */
 export const MAX_WATCH_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
-/** An ongoing watch's default: it is armed to outlast its agent, and what
- *  bounds its cost is the cap on wakes, not its life. */
+/** An ongoing watch's default: it is armed to outlast its agent. */
 export const DEFAULT_ONGOING_TIMEOUT_MS = MAX_WATCH_TIMEOUT_MS;
-/** How many times an hour an ongoing watch may wake its agent. Past it the
- *  watch is muted for good: each wake re-reads the agent's whole context. */
-export const DEFAULT_MAX_WAKES_PER_HOUR = 20;
 /** The most lines one wake quotes; the log has the rest. */
 export const WAKE_LINES = 10;
 /** How much of a line decides whether the next one repeats it. */
@@ -406,10 +400,6 @@ export function noteWake(db: Database.Database, id: number, batch: number, last:
   db.prepare("UPDATE watches SET wakes = ?, last_woke = ? WHERE id = ?").run(batch, last.slice(0, WAKE_COMPARE_CHARS), id);
 }
 
-export function muteWatch(db: Database.Database, id: number, now: number): void {
-  db.prepare("UPDATE watches SET muted_at = ? WHERE id = ? AND muted_at IS NULL").run(now, id);
-}
-
 /** The watch that carried on from this one, if any did. */
 export function resumedAs(db: Database.Database, id: number): number | null {
   const row = db.prepare("SELECT id FROM watches WHERE resumed_from = ? ORDER BY id DESC LIMIT 1").get(id) as { id: number } | undefined;
@@ -469,7 +459,6 @@ export function watchSummary(row: WatchRow): Record<string, unknown> {
     ...(row.until_re ? { until: row.until_re } : {}),
     ...(row.fail_re ? { fail: row.fail_re } : {}),
     ...(row.ongoing ? { ongoing: true, wakes: row.wakes } : {}),
-    ...(row.muted_at !== null ? { muted_at: row.muted_at } : {}),
     ...(row.resumed_from !== null ? { resumed_from: row.resumed_from } : {}),
     ...(row.log_path ? { log: row.log_path } : {}),
     ...(row.ended_at !== null
@@ -515,14 +504,6 @@ export function watchWakeText(row: WatchRow, wake: WatchWake): string {
   if (wake.lines.length === 1 && wake.dropped === 0) return `${name}: ${codeSpan(wake.lines[0].text)}`;
   const more = wake.dropped > 0 ? `\n${wake.dropped} earlier not shown; more: ${codeSpan(`brane watch log ${row.id}`)}` : "";
   return `${name}: ${wake.lines.length + wake.dropped} new lines\n${quoteBlock({ first: null, last: wake.lines })}${more}`;
-}
-
-/** What it writes instead, once, on passing its cap. */
-export function watchMutedText(row: WatchRow, cap: number): string {
-  return (
-    `${watchName(row)} is muted: it woke you ${cap} times within an hour. It runs on, and its end will still wake you. ` +
-    `Read it with ${codeSpan(`brane watch log ${row.id}`)}, or stop it with ${codeSpan(`brane watch stop ${row.id}`)}`
-  );
 }
 
 /** `watch 7 (ci)`. */

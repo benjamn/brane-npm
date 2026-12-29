@@ -19,6 +19,11 @@ export interface ContextMenuItem {
   // aria-disabled only, not the native attribute, so the item stays in the
   // tab order and a screen reader still announces the state.
   disabled?: boolean;
+  // For a menu of settings rather than acts: whether this is the one in
+  // force, which lights the item (and is its aria-pressed).
+  pressed?: boolean;
+  // Quieter text at the item's right edge, such as a setting's value.
+  detail?: string;
 }
 
 // Where the menu sits relative to its trigger:
@@ -111,6 +116,7 @@ export default function ContextMenu({ items, onClose, align = "below", hue = "gr
         <button
           key={item.label}
           aria-disabled={item.disabled || undefined}
+          aria-pressed={item.pressed}
           onClick={(e) => {
             e.stopPropagation();
             if (item.disabled) return;
@@ -123,7 +129,8 @@ export default function ContextMenu({ items, onClose, align = "below", hue = "gr
             borderRadius: 6,
             border: "none",
             backgroundColor: "transparent",
-            color: "#ccc",
+            color: item.pressed ? "#fff" : "#ccc",
+            textShadow: item.pressed ? `0 0 10px rgba(${menuHueRgb(hue)}, 0.9)` : undefined,
             fontSize: 15,
             lineHeight: `${ITEM_LINE}px`,
             cursor: item.disabled ? "default" : "pointer",
@@ -143,6 +150,11 @@ export default function ContextMenu({ items, onClose, align = "below", hue = "gr
         >
           {item.icon ? <span style={{ fontSize: 20, lineHeight: "20px" }}>{item.icon}</span> : null}
           <span>{item.label}</span>
+          {item.detail !== undefined && (
+            // As wide as the longest of these, so a value that changes under
+            // the finger doesn't resize the menu.
+            <span style={{ marginLeft: "auto", minWidth: 96, textAlign: "right", fontSize: 13, opacity: item.pressed ? 1 : 0.55 }}>{item.detail}</span>
+          )}
         </button>
       ))}
     </MenuPanel>

@@ -7,6 +7,52 @@ message in `benjamn/brane-npm`, the repository npm publishes from (see
 [docs/releasing.md](docs/releasing.md)), with pull request links removed.
 This file travels in the npm tarball.
 
+## 0.3.27 - 2026-12-28
+
+Switches for what each agent may reach beyond its own narrative, search
+inside a narrative, and sorting in Files.
+
+- 🔑 Gates, in a narrative's 🦠 menu, sets what its agent may do beyond
+  its own narrative: read, search, write into or revive others, start
+  new ones, launch other kinds of agent, and read other folds' shared
+  wiki pages. 🔑 Defaults, in the list page's new 🦠 menu, sets the
+  same for every agent or one type. A changed default applies to
+  sessions started or revived afterwards, unless you also apply it to
+  the running ones. Gates are not a sandbox: an agent determined to get
+  around them can. Details in `docs/agent-gates.md`
+  ([#745](https://github.com/benjamn/brane/pull/745),
+  [#750](https://github.com/benjamn/brane/pull/750),
+  [#753](https://github.com/benjamn/brane/pull/753),
+  [#754](https://github.com/benjamn/brane/pull/754)).
+- **Changed:** agents that brane didn't start, listed as `external-…`,
+  now begin with every gate off, so they reach only their own narrative
+  and any they are parent or child of. To restore their access, open
+  🔑 Defaults and pick `external`. Agents brane starts have every
+  gate on unless you change that
+  ([#745](https://github.com/benjamn/brane/pull/745)).
+- 🔬 Search in a narrative's 🦠 menu, in its header or on its card in
+  the list, finds messages in that narrative and, separately, in the
+  rest of its brane. Back returns from a hit to the results. Searches
+  no longer wait seconds behind background indexing, and a link to a
+  message always shows the chat, even if you left that narrative on
+  another tab
+  ([#756](https://github.com/benjamn/brane/pull/756),
+  [#757](https://github.com/benjamn/brane/pull/757)).
+- Files sorts a folder by name, size or modification time, in either
+  direction. The lightbox follows the same order
+  ([#747](https://github.com/benjamn/brane/pull/747)).
+- Reviving an archived narrative puts it back in the list, and agents
+  can no longer revive one in place, so no session runs out of sight
+  ([#752](https://github.com/benjamn/brane/pull/752)).
+- `brane watch --ongoing` is never muted. It used to go quiet after 20
+  wakes in an hour, just when there was most to hear
+  ([#748](https://github.com/benjamn/brane/pull/748)).
+- On iOS, pulling past either end of the chat should stretch and spring
+  back even when you start at that end
+  ([#755](https://github.com/benjamn/brane/pull/755)).
+- Isolate and Unisolate are in the list page's 🦠 menu too
+  ([#758](https://github.com/benjamn/brane/pull/758)).
+
 ## 0.3.26 - 2026-12-22
 
 Images, videos and PDFs you can zoom properly, and a fix for the

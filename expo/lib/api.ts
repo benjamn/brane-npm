@@ -32,6 +32,7 @@ import {
   type SleepStatus,
   type WakeRecipe,
 } from "@shared/sleep";
+import type { GateValue, SubjectGates } from "@shared/gates";
 import { lastTerminalSize } from "./terminal";
 import { adoptDaemonByBraneId } from "./registry";
 
@@ -829,6 +830,11 @@ export interface SearchHit {
   /** Where in `content` the query matched, `[start, end)` string offsets from
    *  the search index's tokenizer. Absent from a daemon older than this field. */
   matches?: Array<[number, number]>;
+  /** When it was said, the event's type, and who said it. Absent from an
+   *  older daemon. */
+  time?: number;
+  type?: string;
+  source?: string | null;
 }
 
 export async function searchNarratives(
@@ -849,6 +855,44 @@ export async function searchNarratives(
     throw new Error(data.error ?? `Search ${res.status}`);
   }
   return res.json();
+}
+
+export interface AroundSearch {
+  query: string;
+  /** Hits in the narrative searched from. */
+  here: SearchHit[];
+  /** Hits in the rest of its brane. */
+  elsewhere: SearchHit[];
+  narratives: NarrativeInfo[];
+}
+
+/** Search from inside a narrative: its own hits, and everyone else's. */
+export async function searchFromNarrative(
+  conn: ConnectionParams,
+  query: string,
+  focus: string,
+  limit: number = 30,
+): Promise<AroundSearch> {
+  const res = await fetchWithTimeout(apiUrl(conn, "/api/search"), {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ query, limit, focus }),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error ?? `Search ${res.status}`);
+  }
+  const data = await res.json();
+  if (data.here) return data;
+  // A daemon older than `focus` ignores it and answers with one list. Split
+  // it: fewer hits here than there should be, but each in its right place.
+  const hits: SearchHit[] = data.results ?? [];
+  return {
+    query: data.query,
+    here: hits.filter((h) => h.narrative_id === focus),
+    elsewhere: hits.filter((h) => h.narrative_id !== focus),
+    narratives: data.narratives ?? [],
+  };
 }
 
 // ── Wiki search & read ──────────────────────────────────────────────────
@@ -1385,6 +1429,49 @@ export async function revokeDeviceToken(
   if (res.ok || res.status === 404) return;
   const data = await res.json().catch(() => ({}));
   throw new Error(data.error ?? `Revoke ${res.status}`);
+}
+
+/** One subject's agent gates (docs/agent-gates.md): a narrative id,
+ *  `type:<agent>`, or `*`. Resolves null from a daemon too old to have them,
+ *  or to say what a default resolves to. */
+export async function fetchGates(conn: ConnectionParams, subject: string): Promise<SubjectGates | null> {
+  const res = await fetchWithTimeout(apiUrl(conn, `/api/gates?${new URLSearchParams({ subject })}`), { headers: NO_HEADERS });
+  return readGates(res);
+}
+
+/** Set one gate, or with `default` withdraw the subject's own setting.
+ *  Bodiless, so no preflight. Answers as `fetchGates` does. */
+export async function setGate(
+  conn: ConnectionParams,
+  subject: string,
+  gate: string,
+  value: GateValue | "default",
+): Promise<SubjectGates | null> {
+  const res = await fetchWithTimeout(apiUrl(conn, `/api/gates?${new URLSearchParams({ subject, gate, value })}`), {
+    method: "POST",
+    headers: NO_HEADERS,
+  });
+  return readGates(res);
+}
+
+/** Give the running sessions a default covers today's defaults too. Bodiless,
+ *  and answers as `fetchGates` does. */
+export async function applyDefaultGates(conn: ConnectionParams, subject: string): Promise<SubjectGates | null> {
+  const res = await fetchWithTimeout(apiUrl(conn, `/api/gates?${new URLSearchParams({ subject, apply: "running" })}`), {
+    method: "POST",
+    headers: NO_HEADERS,
+  });
+  return readGates(res);
+}
+
+async function readGates(res: Response): Promise<SubjectGates | null> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    // A daemon with gates says which narrative it doesn't know.
+    if (res.status === 404 && !String(data.error ?? "").startsWith("Unknown narrative")) return null;
+    throw new Error(data.error ?? `Gates ${res.status}`);
+  }
+  return data.resolved ? (data as SubjectGates) : null;
 }
 
 /** This device signs itself out of a daemon: its token is revoked there, for

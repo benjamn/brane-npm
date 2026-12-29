@@ -20,6 +20,7 @@ import { daemonRequest, daemonStream, readDaemonSocket, type DaemonEndpoint } fr
 import { mcpDialTarget } from "../commands/mcp.js";
 import { SCHEMA_SQL, applyMigrations } from "../db/schema.js";
 import { createTestDb } from "./helpers.js";
+import { watchCall } from "../commands/watch.js";
 import { clearStaleSocket, connectionLabel, getSocketPath, listenOnLocalSocket, markUnixConnection, MAX_SOCKET_PATH } from "../daemon/local-socket.js";
 import { samePlace, UNIX_SOCKET_SIGHTING } from "../db/tokens.js";
 import { isLoopbackRequest } from "../daemon/server.js";
@@ -171,6 +172,48 @@ describe("falling back to TCP before anything was sent", () => {
     const path = join(tempDir(), "daemon.sock");
     writeFileSync(path, "not a socket");
     assert.deepEqual(await daemonRequest(await tcpEndpoint(path), "/api/status"), { via: "tcp" });
+  });
+});
+
+describe("a running watch's reports, which carry its secret and no token", () => {
+  const armed = { id: 7, secret: "s3cret" };
+
+  async function tcpDaemon() {
+    const seen: Array<{ method?: string; url?: string; secret: unknown; authorization?: string; body: string }> = [];
+    const tcp = createHttpServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        seen.push({
+          method: req.method,
+          url: req.url,
+          secret: req.headers["x-brane-watch-secret"],
+          authorization: req.headers.authorization,
+          body,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((r) => tcp.listen(0, "127.0.0.1", r));
+    after(() => new Promise<void>((r) => tcp.close(() => r())));
+    return { seen, port: (tcp.address() as AddressInfo).port };
+  }
+
+  it("go over loopback TCP when the daemon has no socket, or a dead one, without the agent's token", async () => {
+    const { seen, port } = await tcpDaemon();
+    const endpoint: DaemonEndpoint = { baseUrl: `http://127.0.0.1:${port}`, token: "agent-token", port: String(port) };
+    assert.equal((await watchCall(endpoint, armed, "finish", { end: "exit" })).status, 200);
+    assert.equal((await watchCall({ ...endpoint, socketPath: crashedSocket() }, armed, "hold")).status, 200);
+    assert.deepEqual(seen, [
+      { method: "POST", url: "/api/watches/7/finish", secret: "s3cret", authorization: undefined, body: '{"end":"exit"}' },
+      { method: "GET", url: "/api/watches/7/hold", secret: "s3cret", authorization: undefined, body: "" },
+    ]);
+  });
+
+  it("never leave loopback: a daemon known only by its tailnet name is not dialed", async () => {
+    const endpoint: DaemonEndpoint = { baseUrl: "https://mac.example.ts.net:4000", token: "agent-token", port: "4000" };
+    await assert.rejects(watchCall(endpoint, armed, "finish", {}), /running without its socket/);
   });
 });
 

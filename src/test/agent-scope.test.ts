@@ -189,6 +189,10 @@ const CLOSED_TO_AGENTS = new Set([
   "GET /api/protocols/pending",
   "POST /api/protocols/approve",
   "POST /api/protocols/revoke",
+  // Gates are the operator's to see and set (docs/agent-gates.md); an
+  // agent reads its own in `whoami`.
+  "GET /api/gates",
+  "POST /api/gates",
   "GET /api/absorb/survey",
   "POST /api/absorb",
   "PATCH /api/branes/archive",

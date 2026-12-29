@@ -12,6 +12,10 @@ import { buildFuzzyIndex, fuzzyFilterIndex, type FuzzyMatch } from "@/lib/fuzzy"
 import { downloadUrl, downloadNameFor } from "@/lib/download";
 import AudioCard from "./AudioCard";
 import Lightbox from "./Lightbox";
+import FileSortMenu from "./FileSortMenu";
+import { setFileSort, useFileSort } from "@/lib/fileSort";
+import { sortEntries, type FileSort } from "@shared/file-sort";
+import { relPart } from "@shared/narrative-format";
 import { folderGallery, isLightboxFile } from "@shared/lightbox-gallery";
 import { isAudioPayload } from "@shared/payload-inline";
 import { MarkdownContent } from "@/components/Markdown";
@@ -141,9 +145,12 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
   }, [isMedia, mediaPath]);
   const path = isMedia ? dirname(mediaPath) : openPath;
 
+  const sort = useFileSort();
+  // One order for the listing and for stepping through its images.
+  const entries = useMemo(() => (data?.type === "directory" ? sortEntries(data.entries, sort) : []), [data, sort]);
   const galleryPathList = useMemo(
-    () => (isMedia && folder ? folderGallery(folder.entries).map((name) => joinRel(folder.path, name)) : []),
-    [isMedia, folder],
+    () => (isMedia && folder ? folderGallery(entries).map((name) => joinRel(folder.path, name)) : []),
+    [isMedia, folder, entries],
   );
   const gallery = useMemo(() => galleryPathList.map((p) => filesRawUrl(conn, nid, p)), [conn, nid, galleryPathList]);
   // Only while the pane shows: the path outlives a switch to another tab.
@@ -433,6 +440,12 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
     return crumbs;
   }, [currentDir, archiveRoot]);
 
+  // Back to the top, where what you sorted for is.
+  const handleSortChange = useCallback((next: FileSort) => {
+    setFileSort(next);
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, []);
+
   const searching = mode === "files" && query.trim().length > 0;
 
   const handleRefresh = useCallback(() => {
@@ -466,6 +479,9 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
             </View>
           )}
         </ScrollView>
+        {!searching && !error && data?.type === "directory" && (
+          <FileSortMenu sort={sort} onChange={handleSortChange} />
+        )}
       </View>
       {searching ? (
         <MatchResults
@@ -497,7 +513,7 @@ const FilesView = forwardRef<FilesViewHandle, FilesViewProps>(function FilesView
             <ArchiveBanner conn={conn} nid={nid} path={data.path} archive={data.archive} />
           )}
           {!loading && !error && data && data.type === "directory" && (
-            <DirectoryListing entries={data.entries} onEntryPress={handleEntryPress} path={data.path} />
+            <DirectoryListing entries={entries} sort={sort} onEntryPress={handleEntryPress} />
           )}
           {!loading && !error && data && data.type === "file" && (
             // While 🔎 has a query, half a screen of room below the file lets
@@ -941,19 +957,21 @@ function renderHighlighted(
 
 function DirectoryListing({
   entries,
+  sort,
   onEntryPress,
-  path,
 }: {
   entries: FilesEntry[];
+  sort: FileSort;
   onEntryPress: (entry: FilesEntry) => void;
-  path: string;
 }) {
   if (entries.length === 0) {
     return <Text style={styles.empty}>Empty directory</Text>;
   }
   return (
     <View style={styles.dirList}>
-      {entries.map((entry) => (
+      {entries.map((entry) => {
+        const meta = entryMeta(entry, sort);
+        return (
         <Pressable
           key={entry.name}
           style={styles.dirItem}
@@ -965,13 +983,18 @@ function DirectoryListing({
             {entry.name}{entry.is_dir ? "/" : ""}
             {entry.link !== undefined && <Text style={styles.linkTarget}> → {entry.link}</Text>}
           </Text>
-          {!entry.is_dir && entry.size !== null && (
-            <Text style={styles.dirSize}>{formatSize(entry.size)}</Text>
-          )}
+          {meta !== null && <Text style={styles.dirMeta}>{meta}</Text>}
         </Pressable>
-      ))}
+        );
+      })}
     </View>
   );
+}
+
+/** A row's one metadata column: its age when that is the sort, else its size. */
+function entryMeta(entry: FilesEntry, sort: FileSort): string | null {
+  if (sort.key === "time") return entry.mtime > 0 ? relPart(entry.mtime).val : null;
+  return entry.is_dir || entry.size === null ? null : formatSize(entry.size);
 }
 
 function FileView({
@@ -1110,6 +1133,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: "#555",
     backgroundColor: "#1a1a1a",
+    // The sort menu hangs from this bar, over the listing.
+    zIndex: 10,
   },
   breadcrumbScroll: { flex: 1 },
   refreshSlot: {
@@ -1146,7 +1171,7 @@ const styles = StyleSheet.create({
   },
   dirIcon: { fontSize: 15 },
   dirName: { color: "#e0e0e0", fontSize: 14, flex: 1, fontFamily: monoFont },
-  dirSize: { color: "#666", fontSize: 12, fontFamily: monoFont },
+  dirMeta: { color: "#666", fontSize: 12, fontFamily: monoFont },
   error: { color: "#ff6b6b", fontSize: 14, padding: 12 },
   empty: { color: "#666", fontSize: 14, fontStyle: "italic", padding: 12 },
   notice: { color: "#888", fontSize: 14, padding: 12 },

@@ -38,6 +38,13 @@ export function revivesAsTwin(role?: string | null): boolean {
   return role === "external" || role === "absorbed";
 }
 
+/** Roles with no agent in them, so nothing for a gate to limit: a utility
+ *  session runs a command, and an absorbed import is a transcript (its Revive
+ *  continues as a new narrative, with that one's own gates). */
+function hasNoAgent(role?: string | null): boolean {
+  return role === "utility" || role === "absorbed";
+}
+
 /** Which side of the chat's message selection an Export item asks for.
  *  `"all"` ignores the selection entirely — it is what the item means when
  *  there is nothing selected, and what the list card's Export always means. */
@@ -61,6 +68,9 @@ export interface NarrativeMenuOptions {
    *  selection lives in the detail screen, and this is the only place the menu
    *  learns of it. The list card has no selection and passes nothing. */
   selectedCount?: number;
+  /** Search from this narrative. Its own screen opens the search under the
+   *  header; the list card opens the narrative with it already open. */
+  onSearch: () => void;
   onMeld: () => void;
   onIsolate: () => void;
   /** Export, told which side of the selection was asked for. `"all"` is the
@@ -74,6 +84,8 @@ export interface NarrativeMenuOptions {
   /** Open the Spawn dialog in Utility mode, in this narrative's fold, with the
    *  last utility run already picked — a `zsh` beside an agent is two taps. */
   onUtility: () => void;
+  /** Open the Gates dialog: this agent's gates (docs/agent-gates.md). */
+  onGates: () => void;
   onRevive: () => void;
   onEnd: () => void;
   onArchiveToggle: () => void;
@@ -87,12 +99,14 @@ export function narrativeMenuItems({
   isIsolated = false,
   canIsolate = true,
   selectedCount = 0,
+  onSearch,
   onMeld,
   onIsolate,
   onExport,
   onRecolor,
   onTwin,
   onUtility,
+  onGates,
   onRevive,
   onEnd,
   onArchiveToggle,
@@ -105,6 +119,8 @@ export function narrativeMenuItems({
   // you continue, an external session is one you can only fork.
   const isExternal = role === "external";
   return [
+    // First, where the list page's own 🦠 menu has it.
+    { icon: "🔬", label: "Search", onPress: onSearch },
     { icon: "🖖", label: "Meld", onPress: onMeld },
     ...(canIsolate
       ? [{
@@ -150,6 +166,7 @@ export function narrativeMenuItems({
     // session isn't, and the dialog falls back to the newest fold when a
     // narrative has none.
     { icon: "🐚", label: "Utility", onPress: onUtility },
+    ...(hasNoAgent(role) ? [] : [{ icon: "🔑", label: "Gates", onPress: onGates }]),
     ...(isExternal
       ? []
       : [

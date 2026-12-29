@@ -28,14 +28,11 @@ import { appendEvent, type NarrativeEvent } from "../db/events.js";
 import { recordToolUse, type ToolUseRow } from "../db/tool-uses.js";
 import {
   armWatch,
-  muteWatch,
   noteWake,
   resumedAs,
   validateWake,
   watchArgv,
-  watchMutedText,
   watchWakeText,
-  DEFAULT_MAX_WAKES_PER_HOUR,
   WATCH_LOST_GRACE_MS,
   type WatchWake,
   clipTail,
@@ -93,9 +90,6 @@ export interface WatchHubDeps {
    *  takes effect without a restart. */
   enabled(): boolean;
   maxRunning(): number;
-  /** `watch.max_wakes_per_hour`: the cap past which an ongoing watch is
-   *  muted. */
-  maxWakesPerHour?(): number;
   /** `WATCH_LOST_GRACE_MS`, shorter in tests. */
   lostGraceMs?: number;
   now?(): number;
@@ -400,33 +394,28 @@ export class WatchHub {
       return { status: 500, body: { error: "Could not record the wake; report it again" } };
     }
     if (event) this.announce(row, event);
-    return { status: 200, body: { ok: true, muted: readWatch(this.db, id)!.muted_at !== null } };
+    return { status: 200, body: { ok: true } };
   }
 
-  /** Inside a transaction: one wake's event, or the notice that the watch is
-   *  now muted. Null when there is nothing to write: the batch is one
-   *  already written (its answer was lost and the process sent it again),
-   *  or the watch is muted. */
+  /** Inside a transaction: one wake's event. Null when the batch is one already
+   *  written (its answer was lost and the process sent it again). There is
+   *  no limit on wakes: a watch that goes quiet under load fails its agent
+   *  exactly when there is most to hear. */
   private appendWake(id: number, wake: WatchWake): NarrativeEvent | null {
     const row = readWatch(this.db, id)!;
-    if (wake.batch <= row.wakes || row.muted_at !== null) return null;
-    const source = watchSource(id);
-    const cap = this.deps.maxWakesPerHour?.() ?? DEFAULT_MAX_WAKES_PER_HOUR;
-    const { n } = this.db
-      .prepare("SELECT COUNT(*) AS n FROM events WHERE narrative_id = ? AND type = 'watch' AND source = ? AND time > ?")
-      .get(row.narrative_id, source, Date.now() - 3_600_000) as { n: number };
-    const muted = n >= cap;
-    if (muted) muteWatch(this.db, id, this.now());
-    else noteWake(this.db, id, wake.batch, wake.last);
+    if (wake.batch <= row.wakes) return null;
+    noteWake(this.db, id, wake.batch, wake.last);
     return appendEvent(this.db, row.narrative_id, "watch", {
-      content: muted ? watchMutedText(row, cap) : watchWakeText(row, wake),
-      source,
+      content: watchWakeText(row, wake),
+      source: watchSource(id),
       meta: {
         watch: {
           id,
           ...(row.label ? { label: row.label } : {}),
           ongoing: true,
-          ...(muted ? { muted: true } : { wake: wake.batch, lines: wake.lines, ...(wake.dropped ? { dropped: wake.dropped } : {}) }),
+          wake: wake.batch,
+          lines: wake.lines,
+          ...(wake.dropped ? { dropped: wake.dropped } : {}),
           ...(row.log_path ? { log: row.log_path } : {}),
           armed_by: row.armed_by,
         },

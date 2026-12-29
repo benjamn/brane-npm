@@ -29,6 +29,8 @@ import {
 } from "../db/watches.js";
 import { WatchHub, parseWatchId, WATCH_DEVICE_REFUSAL, type WatchCaller } from "../daemon/watch-routes.js";
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { OutputTail, WakeQueue, displayLine, formatWatchListing, parseTimeout, parseWatchArgv, renderWatchLog, spawnGuardian } from "../commands/watch.js";
 import { bypassesCittyHelp } from "../cli-args.js";
 import { startMcpListen, wakeListenWaiters, whoamiResult, type McpBridgeClient } from "../daemon/server.js";
@@ -43,7 +45,7 @@ const T0 = 1_800_000_000_000;
 const AGENT = "claude-watch001";
 const OTHER = "claude-other001";
 
-function setup(opts: { now?: () => number; enabled?: boolean; maxRunning?: number; maxWakes?: number; lostGraceMs?: number } = {}) {
+function setup(opts: { now?: () => number; enabled?: boolean; maxRunning?: number; lostGraceMs?: number } = {}) {
   const db = createTestDb();
   for (const id of [AGENT, OTHER]) {
     db.prepare(
@@ -59,7 +61,6 @@ function setup(opts: { now?: () => number; enabled?: boolean; maxRunning?: numbe
     logDir: "/home/u/.brane/watches",
     enabled: () => opts.enabled ?? true,
     maxRunning: () => opts.maxRunning ?? 8,
-    maxWakesPerHour: () => opts.maxWakes ?? 20,
     ...(opts.lostGraceMs !== undefined ? { lostGraceMs: opts.lostGraceMs } : {}),
     now: opts.now ?? (() => T0),
   });
@@ -249,6 +250,30 @@ describe("the watch's process: output, end, and its secret", () => {
   });
 });
 
+// A watch's process presents its secret and no token, and on a daemon without
+// daemon.sock it comes over loopback TCP, where a request that reached the
+// bearer check would be a 401 and the watch would be reported as timed out.
+// Starting a daemon here would reach for Tailscale and tmux on every
+// `brane doctor`, so this reads the source.
+const serverSource = fileURLToPath(new URL("../../src/daemon/server.ts", import.meta.url));
+describe("the routes a watch's process calls", { skip: existsSync(serverSource) ? false : "src not shipped" }, () => {
+  it("are answered on the secret, over loopback only, before the bearer check", () => {
+    const source = readFileSync(serverSource, "utf8");
+    const start = source.indexOf("const requestHandler = ");
+    const bearer = source.indexOf("const auth = authenticate(presented, req)", start);
+    assert.ok(start !== -1 && bearer !== -1, "found the request handler and its bearer check");
+    const before = source.slice(start, bearer);
+    const routes = before.indexOf("(output|wake|finish|hold)$/");
+    assert.notEqual(routes, -1, "the four routes come before the bearer check");
+    const block = before.slice(routes);
+    const loopback = block.indexOf("if (!isLoopbackRequest(req))");
+    assert.notEqual(loopback, -1, "they check for loopback");
+    for (const call of ["watches.hold(", "watches.output(", "watches.wake(", "watches.report("]) {
+      assert.ok(block.indexOf(call) > loopback, `${call}…) comes after the loopback check`);
+    }
+  });
+});
+
 describe("the excerpt a watch's process sends", () => {
   it("lands in the event's words and its meta, numbered", () => {
     const { db, hub } = setup();
@@ -406,7 +431,7 @@ describe("an older database", () => {
 
   it("gains the --ongoing and resume columns", () => {
     const db = createTestDb();
-    const added = ["ongoing", "cwd", "wakes", "last_woke", "muted_at", "resumed_from"];
+    const added = ["ongoing", "cwd", "wakes", "last_woke", "resumed_from"];
     for (const c of added) db.exec(`ALTER TABLE watches DROP COLUMN ${c}`);
     applyMigrations(db);
     const now = (db.pragma("table_info(watches)") as Array<{ name: string }>).map((c) => c.name);
@@ -429,7 +454,7 @@ describe("--ongoing: waking mid-run", () => {
   it("writes an event and runs on; a batch sent twice is written once", () => {
     const { db, hub, announced } = setup();
     const { id, secret } = arm(hub, agent, { ongoing: true, label: "pr" });
-    assert.deepEqual(hub.wake(id, secret, wake(1, "OPEN checks=SUCCESS")), { status: 200, body: { ok: true, muted: false } });
+    assert.deepEqual(hub.wake(id, secret, wake(1, "OPEN checks=SUCCESS")), { status: 200, body: { ok: true } });
     assert.equal(hub.wake(id, secret, wake(1, "OPEN checks=SUCCESS")).status, 200);
     assert.deepEqual(eventsOf(db, AGENT).map((e) => [e.type, e.source, e.content]), [
       ["watch", `watch:${id}`, `watch ${id} (pr): \`OPEN checks=SUCCESS\``],
@@ -460,14 +485,15 @@ describe("--ongoing: waking mid-run", () => {
     hub.close();
   });
 
-  it("is muted past its cap, says so once, and its end still wakes", () => {
-    const { db, hub } = setup({ maxWakes: 2 });
+  it("is never muted, however often it wakes", () => {
+    const { db, hub, announced } = setup();
     const { id, secret } = arm(hub, agent, { ongoing: true });
-    for (let b = 1; b <= 5; b++) hub.wake(id, secret, wake(b, `line ${b}`));
-    assert.equal((hub.wake(id, secret, wake(6, "x")).body as { muted: boolean }).muted, true);
-    const texts = eventsOf(db, AGENT).map((e) => e.content!);
-    assert.equal(texts.length, 3);
-    assert.match(texts[2], /is muted: it woke you 2 times within an hour/);
+    for (let b = 1; b <= 100; b++) hub.wake(id, secret, wake(b, `line ${b}`));
+    assert.deepEqual(
+      eventsOf(db, AGENT).map((e) => e.content),
+      Array.from({ length: 100 }, (_, i) => `watch ${id} (ci): \`line ${i + 1}\``),
+    );
+    assert.equal(announced.length, 100);
     hub.report(id, secret, { end: "exit", exit_code: 0 });
     assert.match(eventsOf(db, AGENT).at(-1)!.content!, /exited 0/);
     hub.close();
@@ -504,7 +530,7 @@ describe("WakeQueue: what is news", () => {
     const first = structuredClone(q.next()!);
     q.add(lines("b"));
     assert.deepEqual(q.next(), first);
-    q.accepted(false);
+    q.accepted();
     assert.deepEqual([q.next()!.batch, q.next()!.last], [2, "b"]);
   });
 
@@ -860,7 +886,6 @@ describe("the event's words", () => {
     cwd: null,
     wakes: 0,
     last_woke: null,
-    muted_at: null,
     resumed_from: null,
     id: 7,
     narrative_id: AGENT,

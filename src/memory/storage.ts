@@ -261,6 +261,12 @@ export function upsertChunks(db: Database.Database, chunks: EmbeddedChunk[]): vo
 /** Hybrid search: three ranked arms fused by reciprocal rank, then weighted by
  *  how much of the query each row actually contains.
  *  When braneIds is provided, results are scoped to narratives in those branes.
+ *  When `nids` is provided, every arm is limited to those narratives
+ *  *before* it ranks and cuts: a caller allowed to see only a few narratives
+ *  (an agent's gates, docs/agent-gates.md) must not lose its own matches
+ *  to stronger ones it will never be shown.
+ *  `exclude` is the reverse: everything but one narrative, whose hits the
+ *  caller already has (see `searchAround`), again before the cut.
  *
  *  Quoted phrases in `queryText` are **requirements** — every phrase atom must
  *  appear in a row's content, and this is the one filter permitted to return
@@ -275,6 +281,8 @@ export function searchHybrid(
   queryText: string,
   limit: number,
   braneIds?: string[],
+  nids?: ReadonlySet<string>,
+  exclude?: string,
 ): SearchResult[] {
   // Build brane filter set if scoping is requested
   let braneNids: Set<string> | undefined;
@@ -312,9 +320,10 @@ export function searchHybrid(
   // ANY always returns something but ranks loosely. Running both means a query
   // is never silently unanswerable, and agreement between them is itself signal
   // — a row that both arms rank highly collects from both.
-  const allRows = searchFts(db, prepareFtsQuery(queryText), fetchLimit);
-  const anyRows = searchFts(db, prepareFtsAnyQuery(queryText), fetchLimit);
-  const vecRows = searchVector(db, queryVector, fetchLimit);
+  const within = nids ? JSON.stringify([...nids]) : undefined;
+  const allRows = searchFts(db, prepareFtsQuery(queryText), fetchLimit, within, exclude);
+  const anyRows = searchFts(db, prepareFtsAnyQuery(queryText), fetchLimit, within, exclude);
+  const vecRows = searchVector(db, queryVector, fetchLimit, within, exclude);
 
   // Rows the ALL arm matched — every query term present. That's the strong
   // lexical evidence the relevance floor exempts.
@@ -456,29 +465,68 @@ export function searchHybrid(
     .map((r) => ({ ...r, match: "weak" as const }));
 }
 
+/** The most neighbours sqlite-vec's vec0 will return for one query. */
+const VEC_MAX_K = 4096;
+
+function countChunks(db: Database.Database, narrativeId: string): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM memory_chunks WHERE narrative_id = ?")
+    .get(narrativeId) as { n: number };
+  return row.n;
+}
+
 function searchVector(
   db: Database.Database,
   queryVector: Float32Array,
   limit: number,
+  /** A JSON array of narrative ids to stay within, if any. */
+  within?: string,
+  /** A narrative to leave out, if any. */
+  exclude?: string,
 ): SearchResult[] {
   const totalNarratives = getTotalNarratives(db);
   const dfMap = loadDfMap(db);
 
-  const rows = db
-    .prepare(
-      `SELECT v.chunk_id, v.distance, c.narrative_id, c.seq, c.content
-       FROM memory_vec v
-       JOIN memory_chunks c ON c.id = v.chunk_id
-       WHERE v.embedding MATCH ? AND k = ?
-       ORDER BY v.distance`,
-    )
-    .all(vecToBuffer(queryVector), limit) as Array<{
+  // The KNN index cannot be asked for "the nearest among these narratives":
+  // it returns its k nearest overall, and filtering those afterwards is the
+  // crowding-out `nids` exists to prevent. A limited search measures every
+  // chunk of the allowed narratives instead, which is exact, and affordable
+  // because the set is small (one narrative, its relatives, a fold).
+  //
+  // Leaving one narrative out has the same trouble in reverse, but there the
+  // index can still do the work: ask for as many extra neighbours as that
+  // narrative has chunks, and however many of them it takes, `limit` others
+  // remain. vec0 refuses a k past VEC_MAX_K.
+  const k = exclude === undefined ? limit : Math.min(VEC_MAX_K, limit + countChunks(db, exclude));
+  const measured = (within === undefined
+    ? db
+        .prepare(
+          `SELECT v.chunk_id, v.distance, c.narrative_id, c.seq, c.content
+           FROM memory_vec v
+           JOIN memory_chunks c ON c.id = v.chunk_id
+           WHERE v.embedding MATCH ? AND k = ?
+           ORDER BY v.distance`,
+        )
+        .all(vecToBuffer(queryVector), k)
+    : db
+        .prepare(
+          `SELECT c.id AS chunk_id, vec_distance_cosine(v.embedding, ?) AS distance, c.narrative_id, c.seq, c.content
+           FROM memory_chunks c
+           JOIN memory_vec v ON v.chunk_id = c.id
+           WHERE c.narrative_id IN (SELECT value FROM json_each(?))
+           ORDER BY distance
+           LIMIT ?`,
+        )
+        .all(vecToBuffer(queryVector), within, limit)) as Array<{
     chunk_id: string;
     distance: number;
     narrative_id: string;
     seq: number;
     content: string;
   }>;
+  const rows = exclude === undefined
+    ? measured
+    : measured.filter((r) => r.narrative_id !== exclude).slice(0, limit);
 
   return rows.map((row) => {
     const rawScore = Math.max(0, 1.0 - row.distance);
@@ -525,6 +573,10 @@ function searchFts(
   db: Database.Database,
   ftsQuery: string | null,
   limit: number,
+  /** A JSON array of narrative ids to stay within, if any. */
+  within?: string,
+  /** A narrative to leave out, if any. */
+  exclude?: string,
 ): SearchResult[] {
   if (!ftsQuery) return [];
 
@@ -534,11 +586,16 @@ function searchFts(
         `SELECT c.narrative_id, c.seq, c.content, bm25(memory_fts) as bm25_score
          FROM memory_fts
          JOIN memory_chunks c ON memory_fts.rowid = c.rowid
-         WHERE memory_fts MATCH ?
+         WHERE memory_fts MATCH ?${within === undefined ? "" : " AND c.narrative_id IN (SELECT value FROM json_each(?))"}${exclude === undefined ? "" : " AND c.narrative_id <> ?"}
          ORDER BY bm25_score
          LIMIT ?`,
       )
-      .all(ftsQuery, limit) as Array<{
+      .all(
+        ftsQuery,
+        ...(within === undefined ? [] : [within]),
+        ...(exclude === undefined ? [] : [exclude]),
+        limit,
+      ) as Array<{
       narrative_id: string;
       seq: number;
       content: string;
